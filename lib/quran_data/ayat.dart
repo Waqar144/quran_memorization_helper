@@ -121,23 +121,38 @@ String _getContext(int ayahIdx, String text) {
   return "$text$_ayahSeparatorWord${firstFive.join(' ')}$threeDot";
 }
 
-/// Words of each ayah that need to be highlighted in a mutashabiha because
-/// they are where the reciter gets confused. Loaded from
-/// assets/mutashabiha_hl.json which maps an absolute ayah index to the
-/// indexes of its words (split on ZWNJ, counted within that ayah only).
-Map<int, List<int>>? _highlightsCache;
+/// The words of each ayah that need to be highlighted in a mutashabiha
+/// because they are where the reciter gets confused:
+/// ayah -> (partner ayah -> word indexes).
+///
+/// The partner identifies the mutashabiha: it is the first ayah of the
+/// entry's "src", or of its first match when the ayah itself is the "src".
+/// [anyPartner] is used for ayahs that have the same highlight in every
+/// mutashabiha they are in.
+typedef MutashabihaHighlights = Map<int, Map<int, List<int>>>;
+const int anyPartner = -1;
 
-Future<Map<int, List<int>>> loadMutashabihaHighlights() async {
-  if (_highlightsCache != null) return _highlightsCache!;
+/// Loads assets/mutashabiha_hl.json. It maps an absolute ayah index to either
+/// a list of word indexes (split on ZWNJ, counted within that ayah only), or
+/// to an object mapping the partner ayah index to such a list.
+Future<MutashabihaHighlights> loadMutashabihaHighlights() async {
   final bytes = await rootBundle.load("assets/mutashabiha_hl.json");
   final map =
       jsonDecode(utf8.decode(bytes.buffer.asUint8List()))
           as Map<String, dynamic>;
-  _highlightsCache = {
+  List<int> words(dynamic list) => <int>[
+    for (final w in list as List) w as int,
+  ];
+  return {
     for (final e in map.entries)
-      int.parse(e.key): <int>[for (final w in e.value as List) w as int],
+      int.parse(e.key):
+          e.value is List
+              ? {anyPartner: words(e.value)}
+              : {
+                for (final p in (e.value as Map<String, dynamic>).entries)
+                  int.parse(p.key): words(p.value),
+              },
   };
-  return _highlightsCache!;
 }
 
 /// Converts the per ayah highlighted word indexes into word indexes of the
@@ -145,14 +160,20 @@ Future<Map<int, List<int>>> loadMutashabihaHighlights() async {
 /// between consecutive ayahs.
 List<int> _highlightedWords(
   List<int> ayahIdxes,
-  Map<int, List<int>> highlights,
+  MutashabihaHighlights highlights,
+  int partner,
 ) {
   final List<int> ret = [];
   int offset = 0;
   for (final ayahIdx in ayahIdxes) {
     final wordCount =
         QuranText.instance.ayahText(ayahIdx).split('\u200c').length;
-    for (final w in highlights[ayahIdx] ?? const <int>[]) {
+    final ayahHighlights = highlights[ayahIdx];
+    final words =
+        ayahHighlights?[partner] ??
+        ayahHighlights?[anyPartner] ??
+        const <int>[];
+    for (final w in words) {
       // out of range indexes are ignored
       if (w >= 0 && w < wordCount) ret.add(offset + w);
     }
@@ -161,10 +182,31 @@ List<int> _highlightedWords(
   return ret;
 }
 
+int _firstAyah(dynamic m) =>
+    (m["ayah"] is List ? (m["ayah"] as List).first : m["ayah"]) as int;
+
+/// Creates a Mutashabiha from its json entry in mutashabiha_data.json
+Mutashabiha mutashabihaFromJson(
+  dynamic m, [
+  MutashabihaHighlights highlights = const {},
+]) {
+  final int ctx = (m["ctx"] as int?) ?? 0;
+  final muts = m["muts"] as List<dynamic>;
+  final int srcFirstAyah = _firstAyah(m["src"]);
+  return Mutashabiha(
+    ayatFromJsonObj(m["src"], ctx, highlights, _firstAyah(muts.first)),
+    [
+      for (final match in muts)
+        ayatFromJsonObj(match, ctx, highlights, srcFirstAyah),
+    ],
+  );
+}
+
 MutashabihaAyat ayatFromJsonObj(
   dynamic m,
   int ctx, [
-  Map<int, List<int>> highlights = const {},
+  MutashabihaHighlights highlights = const {},
+  int partner = anyPartner,
 ]) {
   try {
     List<int> ayahIdxes;
@@ -198,7 +240,7 @@ MutashabihaAyat ayatFromJsonObj(
       text,
       [],
       ayahIdx: ayahIdxes.first,
-      highlightedWords: _highlightedWords(ayahIdxes, highlights),
+      highlightedWords: _highlightedWords(ayahIdxes, highlights, partner),
     );
   } catch (e) {
     // print(e);
@@ -221,17 +263,7 @@ Future<List<Mutashabiha>> importParaMutashabihat(int paraIdx) async {
   List<Mutashabiha> mutashabihat = [];
   for (final m in list) {
     if (m == null) continue;
-    try {
-      int ctx = (m["ctx"] as int?) ?? 0;
-      MutashabihaAyat src = ayatFromJsonObj(m["src"], ctx, highlights);
-      List<MutashabihaAyat> matches = [];
-      for (final match in m["muts"] as List<dynamic>) {
-        matches.add(ayatFromJsonObj(match, ctx, highlights));
-      }
-      mutashabihat.add(Mutashabiha(src, matches));
-    } catch (e) {
-      rethrow;
-    }
+    mutashabihat.add(mutashabihaFromJson(m, highlights));
   }
 
   mutashabihat.sort((a, b) {
@@ -258,17 +290,7 @@ Future<List<Mutashabiha>> importAllMutashabihat() async {
   for (final paraMutashabihat in map.entries) {
     for (final m in paraMutashabihat.value as List) {
       if (m == null) continue;
-      try {
-        int ctx = (m["ctx"] as int?) ?? 0;
-        MutashabihaAyat src = ayatFromJsonObj(m["src"], ctx, highlights);
-        List<MutashabihaAyat> matches = [];
-        for (final match in m["muts"] as List<dynamic>) {
-          matches.add(ayatFromJsonObj(match, ctx, highlights));
-        }
-        mutashabihat.add(Mutashabiha(src, matches));
-      } catch (e) {
-        rethrow;
-      }
+      mutashabihat.add(mutashabihaFromJson(m, highlights));
     }
   }
 
