@@ -69,6 +69,7 @@ flutter:
   assets:
     - assets/ur.junagarhi.txt
     - assets/mutashabiha_data.json
+    - assets/mutashabiha_hl.json
     - assets/quran_simple.txt
     - android/app/src/main/res/mipmap-hdpi/ic_launcher.png
 

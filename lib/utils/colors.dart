@@ -5,8 +5,16 @@ final markedWordBgColorLight = Colors.red.shade100;
 final markedWordBgColorDark = Colors.red.withAlpha(80);
 const markedWordFgColor = Colors.red;
 
-/// Returns text spans for ayah where marked words are colored red
-List<TextSpan> textSpansForAyah(Ayat ayah) {
+/// Color for the confusing words of a mutashabiha ayah
+Color mutashabihaHighlightColor(BuildContext context) =>
+    Theme.of(context).brightness == Brightness.dark
+        ? Colors.lightBlue.shade300
+        : Colors.blue.shade700;
+
+/// Returns text spans for ayah where marked words are colored red.
+/// If [ayah] is a [MutashabihaAyat], its highlighted words are colored with
+/// [highlightColor].
+List<TextSpan> textSpansForAyah(Ayat ayah, {Color? highlightColor}) {
   final List<String> words = ayah.text.split("\u200c");
   List<TextSpan> ret = [];
   String currentString = "";
@@ -23,6 +31,19 @@ List<TextSpan> textSpansForAyah(Ayat ayah) {
         TextSpan(
           text: "${words[i]} ",
           style: TextStyle(inherit: true, color: markedWordFgColor),
+        ),
+      );
+    } else if (highlightColor != null &&
+        ayah is MutashabihaAyat &&
+        ayah.highlightedWords.contains(i)) {
+      if (currentString.isNotEmpty) {
+        ret.add(TextSpan(text: currentString));
+        currentString = "";
+      }
+      ret.add(
+        TextSpan(
+          text: "${words[i]} ",
+          style: TextStyle(inherit: true, color: highlightColor),
         ),
       );
     } else {

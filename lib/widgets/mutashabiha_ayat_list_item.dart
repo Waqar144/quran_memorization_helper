@@ -15,7 +15,10 @@ class _AyatListItemWithMetadata extends StatelessWidget {
   Widget build(BuildContext context) {
     final widget = RichText(
       text: TextSpan(
-        children: textSpansForAyah(ayah),
+        children: textSpansForAyah(
+          ayah,
+          highlightColor: mutashabihaHighlightColor(context),
+        ),
         style: TextStyle(
           color: Theme.of(context).textTheme.bodyMedium?.color,
           fontFamily: getQuranFont(),
@@ -62,7 +65,10 @@ class MutashabihaAyatListItem extends StatelessWidget {
         ListTile(
           title: RichText(
             text: TextSpan(
-              children: textSpansForAyah(m),
+              children: textSpansForAyah(
+                m,
+                highlightColor: mutashabihaHighlightColor(context),
+              ),
               style: TextStyle(
                 color: theme.textTheme.bodyMedium?.color,
                 fontFamily: getQuranFont(),
