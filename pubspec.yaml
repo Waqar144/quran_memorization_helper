@@ -40,6 +40,8 @@ dependencies:
   file_picker: ^8.1.7
   wakelock_plus: ^1.1.4
   url_launcher: ^6.2.1
+  flutter_onnxruntime: ^1.10.0
+  record: ^7.2.0
 
 dev_dependencies:
   flutter_test:
@@ -71,6 +73,8 @@ flutter:
     - assets/mutashabiha_data.json
     - assets/mutashabiha_hl.json
     - assets/quran_simple.txt
+    - assets/tilawa/lite-manifest.json
+    - assets/tilawa/phonemes-v3.txt
     - android/app/src/main/res/mipmap-hdpi/ic_launcher.png
 
   # An image asset can refer to one or more resolution-specific "variants", see

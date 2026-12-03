@@ -199,6 +199,7 @@ class MainPageState extends State<MainPage>
       'Bookmarks': _openBookmarksPage,
       'Mutashabihat': _openMutashabihat,
       'Settings': _openSettings,
+      'Tilawa test': () => Navigator.pushNamed(context, tilawaTestPage),
     };
     return PopupMenuButton<String>(
       popUpAnimationStyle: AnimationStyle(

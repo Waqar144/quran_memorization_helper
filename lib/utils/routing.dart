@@ -12,6 +12,7 @@ import 'package:quran_memorization_helper/pages/mutashabihas_page.dart';
 import 'package:quran_memorization_helper/pages/marked_ayahs_page.dart';
 import 'package:quran_memorization_helper/pages/bookmarks_page.dart';
 import 'package:quran_memorization_helper/pages/read_only_quran_page.dart';
+import 'package:quran_memorization_helper/pages/tilawa_test_page.dart';
 
 MaterialPageRoute handleRoute(RouteSettings settings) {
   return MaterialPageRoute(
@@ -44,6 +45,7 @@ MaterialPageRoute handleRoute(RouteSettings settings) {
         openSearchPage => QuranSearchPage(
           settings.arguments as QuranSearchPageArgs,
         ),
+        tilawaTestPage => const TilawaTestPage(),
         // MainPage is the default
         _ => const MainPage(),
       };
