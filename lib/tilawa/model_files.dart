@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart' show ByteData, rootBundle;
+
 import 'package:path_provider/path_provider.dart';
 
 const String kModelUrl =
@@ -24,7 +26,24 @@ Future<Directory> tilawaDir() async {
 Future<File> modelFile() async =>
     File('${(await tilawaDir()).path}/model.onnx');
 
-Future<bool> modelPresentOnDisk() async => (await modelFile()).existsSync();
+/// Whether the model is on disk. TEMP: if it isn't, it's copied from the bundled asset when the app has one.
+Future<bool> modelPresentOnDisk() async {
+  final f = await modelFile();
+  if (f.existsSync()) return true;
+  final ByteData data;
+  try {
+    data = await rootBundle.load('assets/tilawa/model.onnx');
+  } catch (_) {
+    return false; // not bundled
+  }
+  final tmp = File('${f.path}.part');
+  await tmp.writeAsBytes(
+    data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+    flush: true,
+  );
+  await tmp.rename(f.path);
+  return true;
+}
 
 /// Downloads the model if missing. `onProgress` gets a fraction in [0, 1].
 Future<void> downloadModelFile(void Function(double) onProgress) async {
