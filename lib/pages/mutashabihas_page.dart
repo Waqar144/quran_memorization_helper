@@ -1,4 +1,7 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:quran_memorization_helper/debug/mutashabiha_hl_editor.dart';
 import 'package:quran_memorization_helper/models/ayat.dart';
 import 'package:quran_memorization_helper/models/routing.dart';
 import 'package:quran_memorization_helper/models/settings.dart';
@@ -62,6 +65,7 @@ class ParaMutashabihat extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(
         title: Text("Mutashabihat for ${paraText()} ${args.para + 1}"),
+        actions: [if (kDebugMode) const _HighlightsEditorActions()],
       ),
       body: FutureBuilder(
         future: _importParaMutashabihat(),
@@ -89,6 +93,45 @@ class ParaMutashabihat extends StatelessWidget {
           );
         },
       ),
+    );
+  }
+}
+
+/// TEMPORARY: toggles the highlights edit mode and copies the edited json
+class _HighlightsEditorActions extends StatelessWidget {
+  const _HighlightsEditorActions();
+
+  @override
+  Widget build(BuildContext context) {
+    final editor = MutashabihaHlEditor.instance;
+    return ListenableBuilder(
+      listenable: editor,
+      builder: (context, _) {
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (editor.enabled)
+              IconButton(
+                tooltip: "Copy highlights json",
+                icon: const Icon(Icons.copy),
+                onPressed: () async {
+                  await Clipboard.setData(
+                    ClipboardData(text: editor.toJsonString()),
+                  );
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text("Copied highlights json")),
+                  );
+                },
+              ),
+            IconButton(
+              tooltip: "Edit highlights",
+              icon: Icon(editor.enabled ? Icons.edit_off : Icons.edit),
+              onPressed: () => editor.setEnabled(!editor.enabled),
+            ),
+          ],
+        );
+      },
     );
   }
 }

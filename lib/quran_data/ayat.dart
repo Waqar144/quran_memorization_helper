@@ -1,4 +1,5 @@
 import 'package:quran_memorization_helper/quran_data/quran_text.dart';
+import 'package:quran_memorization_helper/debug/mutashabiha_hl_editor.dart';
 
 import 'surahs.dart';
 import 'dart:convert';
@@ -39,8 +40,12 @@ class MutashabihaAyat extends Ayat {
 
   /// Indexes of the words in [text] (split on ZWNJ) that differ from the
   /// other ayahs of the mutashabiha in a way that confuses the reciter.
-  /// These come from the "hl" field in assets/mutashabiha_data.json.
+  /// These come from assets/mutashabiha_hl.json.
   final List<int> highlightedWords;
+
+  /// The ayah this one is compared with in its mutashabiha, used as the key
+  /// for its highlights. See [MutashabihaHighlights].
+  final int partner;
 
   MutashabihaAyat(
     this.surahIdx,
@@ -49,7 +54,13 @@ class MutashabihaAyat extends Ayat {
     super.markedWords, {
     required super.ayahIdx,
     this.highlightedWords = const [],
+    this.partner = anyPartner,
   });
+
+  /// The absolute indexes of the ayahs in this item
+  List<int> get ayahIdxes => [
+    for (final a in surahAyahIndexes) toAbsoluteAyahOffset(surahIdx, a),
+  ];
 
   String surahAyahIndexesString() {
     return surahAyahIndexes.fold("", (String s, int v) {
@@ -136,10 +147,19 @@ const int anyPartner = -1;
 /// a list of word indexes (split on ZWNJ, counted within that ayah only), or
 /// to an object mapping the partner ayah index to such a list.
 Future<MutashabihaHighlights> loadMutashabihaHighlights() async {
-  final bytes = await rootBundle.load("assets/mutashabiha_hl.json");
-  final map =
-      jsonDecode(utf8.decode(bytes.buffer.asUint8List()))
-          as Map<String, dynamic>;
+  // TEMPORARY: in debug builds, prefer the file the highlights editor writes
+  final String json =
+      await readEditedHighlightsJson() ??
+      utf8.decode(
+        (await rootBundle.load(
+          "assets/mutashabiha_hl.json",
+        )).buffer.asUint8List(),
+      );
+  return parseMutashabihaHighlights(json);
+}
+
+MutashabihaHighlights parseMutashabihaHighlights(String json) {
+  final map = jsonDecode(json) as Map<String, dynamic>;
   List<int> words(dynamic list) => <int>[
     for (final w in list as List) w as int,
   ];
@@ -158,7 +178,7 @@ Future<MutashabihaHighlights> loadMutashabihaHighlights() async {
 /// Converts the per ayah highlighted word indexes into word indexes of the
 /// displayed text of the given ayahs, where there is one separator word
 /// between consecutive ayahs.
-List<int> _highlightedWords(
+List<int> highlightedWordsFor(
   List<int> ayahIdxes,
   MutashabihaHighlights highlights,
   int partner,
@@ -240,7 +260,8 @@ MutashabihaAyat ayatFromJsonObj(
       text,
       [],
       ayahIdx: ayahIdxes.first,
-      highlightedWords: _highlightedWords(ayahIdxes, highlights, partner),
+      highlightedWords: highlightedWordsFor(ayahIdxes, highlights, partner),
+      partner: partner,
     );
   } catch (e) {
     // print(e);
