@@ -9,6 +9,9 @@ import 'package:quran_memorization_helper/quran_data/pages.dart';
 import 'package:quran_memorization_helper/quran_data/para_bounds.dart';
 import 'package:quran_memorization_helper/quran_data/quran_text.dart';
 import 'package:quran_memorization_helper/quran_data/surahs.dart';
+import 'package:quran_memorization_helper/tilawa/follower.dart';
+import 'package:quran_memorization_helper/tilawa/model_files.dart';
+import 'package:quran_memorization_helper/tilawa/recitation.dart';
 import 'package:quran_memorization_helper/widgets/go_to_surah_ayah_list_view.dart';
 import 'package:quran_memorization_helper/widgets/my_orientation_build.dart';
 import 'package:quran_memorization_helper/widgets/read_quran.dart';
@@ -35,6 +38,8 @@ class MainPageState extends State<MainPage>
   PageController _pageController = PageController(initialPage: 0);
   Mushaf _currentFontStyle = Mushaf.Indopak16Line;
   late final Future<void> _initialLoadFuture;
+  WordPos? _lastRecitedPos;
+  String? _shownRecitationError;
 
   ParaAyatModel get model => _paraModel;
   Future<void> get initialLoadFuture => _initialLoadFuture;
@@ -48,6 +53,7 @@ class MainPageState extends State<MainPage>
     QuranText.instance.loadData(_currentFontStyle);
 
     Settings.instance.addListener(_onSettingsChanged);
+    Recitation.instance.addListener(_onRecitationChanged);
 
     WidgetsBinding.instance.addObserver(this);
     super.initState();
@@ -58,6 +64,8 @@ class MainPageState extends State<MainPage>
     _paraModel.dispose();
     WidgetsBinding.instance.removeObserver(this);
     Settings.instance.removeListener(_onSettingsChanged);
+    Recitation.instance.removeListener(_onRecitationChanged);
+    Recitation.instance.stop();
     _scrollController.dispose();
     _drawerTabController.dispose();
     _pageController.dispose();
@@ -70,6 +78,105 @@ class MainPageState extends State<MainPage>
         _currentFontStyle = Settings.instance.mushaf;
         QuranText.instance.loadData(_currentFontStyle);
       });
+    }
+  }
+
+  /// Shows why recitation stopped, and turns the page as the reciter moves on to the next one.
+  void _onRecitationChanged() {
+    final rec = Recitation.instance;
+    final err = rec.error;
+    if (err != null && err != _shownRecitationError && mounted) {
+      _shownRecitationError = err;
+      showSnackBarMessage(context, error: true, "Recitation stopped: $err");
+    }
+    if (!rec.active) {
+      _lastRecitedPos = null;
+      return;
+    }
+    final pos = rec.position;
+    if (pos == null || pos == _lastRecitedPos) return;
+    _lastRecitedPos = pos;
+    final page = pageForWord(pos.ayah, pos.basmala ? 0 : pos.word);
+    final current = Settings.instance.currentReadingPage;
+    if (mapToDualModePage(page) != mapToDualModePage(current)) {
+      _goToPage(page, animate: true);
+    }
+  }
+
+  Future<void> _onMicPressed() async {
+    final rec = Recitation.instance;
+    if (rec.active) {
+      await rec.stop();
+      return;
+    }
+    if (!await _ensureRecitationModel()) return;
+    try {
+      await rec.startMic(
+        hintAyah:
+            firstAyahOfPage(
+              Settings.instance.currentReadingPage,
+              Settings.instance.mushaf,
+            ) ??
+            0,
+      );
+    } catch (e) {
+      if (mounted) showSnackBarMessage(context, error: true, "Error: $e");
+    }
+  }
+
+  /// Asks to download the model if it isn't there yet. Returns whether it's there.
+  Future<bool> _ensureRecitationModel() async {
+    final rec = Recitation.instance;
+    if (await rec.modelPresent()) return true;
+    if (!mounted) return false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder:
+          (ctx) => AlertDialog(
+            title: const Text("Download recitation model?"),
+            content: Text(
+              "Following your recitation needs a "
+              "${(kModelBytes / 1e6).toStringAsFixed(1)} MB model from tilawa.dev. "
+              "It is downloaded once; recitation is then processed on this device.",
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text("Cancel"),
+              ),
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text("Download"),
+              ),
+            ],
+          ),
+    );
+    if (ok != true || !mounted) return false;
+
+    final navigator = Navigator.of(context);
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder:
+          (ctx) => ListenableBuilder(
+            listenable: rec,
+            builder:
+                (ctx, _) => AlertDialog(
+                  title: const Text("Downloading…"),
+                  content: LinearProgressIndicator(value: rec.downloadProgress),
+                ),
+          ),
+    );
+    try {
+      await rec.downloadModel();
+      navigator.pop();
+      return true;
+    } catch (e) {
+      navigator.pop();
+      if (mounted) {
+        showSnackBarMessage(context, error: true, "Download failed: $e");
+      }
+      return false;
     }
   }
 
@@ -104,6 +211,8 @@ class MainPageState extends State<MainPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) async {
     if (state == AppLifecycleState.paused) {
+      // The microphone isn't available in the background.
+      Recitation.instance.stop();
       if (!_pageController.hasClients) return;
 
       int page = _pageController.page?.floor() ?? 0;
@@ -374,8 +483,60 @@ class MainPageState extends State<MainPage>
     };
   }
 
+  Widget _recitationButton() {
+    return ListenableBuilder(
+      listenable: Recitation.instance,
+      builder: (context, _) {
+        final rec = Recitation.instance;
+        final busy =
+            rec.status == RecitationStatus.loading ||
+            rec.status == RecitationStatus.downloading;
+        return IconButton(
+          tooltip: switch (rec.status) {
+            RecitationStatus.searching => "Listening… (tap to stop)",
+            RecitationStatus.following => "Following (tap to stop)",
+            _ => "Recite",
+          },
+          onPressed: busy ? null : _onMicPressed,
+          icon:
+              busy
+                  ? const SizedBox.square(
+                    dimension: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                  : Icon(
+                    rec.active ? Icons.mic : Icons.mic_none,
+                    color: switch (rec.status) {
+                      RecitationStatus.searching => Colors.amber,
+                      RecitationStatus.following => Colors.red,
+                      _ => null,
+                    },
+                  ),
+        );
+      },
+    );
+  }
+
+  Widget _hideWordsButton() {
+    return ListenableBuilder(
+      listenable: Recitation.instance,
+      builder: (context, _) {
+        final rec = Recitation.instance;
+        if (!rec.active) return const SizedBox.shrink();
+        return IconButton(
+          tooltip:
+              rec.hideWords ? "Show all words" : "Hide words not recited yet",
+          onPressed: () => rec.hideWords = !rec.hideWords,
+          icon: Icon(rec.hideWords ? Icons.visibility_off : Icons.visibility),
+        );
+      },
+    );
+  }
+
   List<Widget> _appBarActions() {
     return [
+      _recitationButton(),
+      _hideWordsButton(),
       IconButton(
         tooltip: "Index",
         icon: const Icon(Icons.toc),

@@ -19,6 +19,7 @@ import 'package:quran_memorization_helper/quran_data/sixteen_line_indopak_layout
 import 'package:quran_memorization_helper/quran_data/fifteen_line_uthmani_layout.dart';
 import 'package:quran_memorization_helper/quran_data/fifteen_line_indopak_layout.dart';
 import 'package:quran_memorization_helper/quran_data/thirteen_line_indopak_layout.dart';
+import 'package:quran_memorization_helper/tilawa/recitation.dart';
 import 'package:quran_memorization_helper/quran_data/page_layout_types.dart'
     as layout;
 import 'package:quran_memorization_helper/utils/utils.dart';
@@ -857,6 +858,11 @@ class _PageWidgetState extends State<PageWidget> {
   void initState() {
     super.initState();
     _subscription = widget.repaintStream.listen(_triggerRepaint);
+    Recitation.instance.addListener(_onRecitationChanged);
+  }
+
+  void _onRecitationChanged() {
+    setState(() {});
   }
 
   void _triggerRepaint(v) {
@@ -867,6 +873,7 @@ class _PageWidgetState extends State<PageWidget> {
   void dispose() {
     _disposeRecognizers();
     _subscription?.cancel();
+    Recitation.instance.removeListener(_onRecitationChanged);
     super.dispose();
   }
 
@@ -1124,6 +1131,15 @@ class _PageWidgetState extends State<PageWidget> {
           } else {
             style = _highlightStyle(darkMode);
           }
+        }
+
+        // While reciting: hidden until recited, the current word, or a hint (the word the reciter got stuck on).
+        final recStyle = recitationWordStyle(
+          Recitation.instance.wordDisplay(a.ayahIndex, wordIdx),
+          themeData,
+        );
+        if (recStyle != null) {
+          style = style == null ? recStyle : style.merge(recStyle);
         }
 
         final tapHandler = _addRecognizer(

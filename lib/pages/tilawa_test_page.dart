@@ -1,27 +1,17 @@
-// Spike: try the Tilawa model in the app. Recite (or play a WAV file) and the current word is highlighted.
-// Word following only, no mistake detection.
-import 'dart:async';
+// Spike: debug view of the recitation session (see lib/tilawa/recitation.dart). Recite or play a WAV file and the
+// current word is highlighted; shows the raw phonemes, speed and match cost.
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:quran_memorization_helper/models/settings.dart';
-import 'package:quran_memorization_helper/quran_data/fifteen_line_indopak_layout.dart';
-import 'package:quran_memorization_helper/quran_data/fifteen_line_uthmani_layout.dart';
+import 'package:quran_memorization_helper/quran_data/pages.dart';
 import 'package:quran_memorization_helper/quran_data/quran_text.dart';
-import 'package:quran_memorization_helper/quran_data/sixteen_line_indopak_layout.dart';
-import 'package:quran_memorization_helper/quran_data/thirteen_line_indopak_layout.dart';
 import 'package:quran_memorization_helper/quran_data/surahs.dart';
-import 'package:quran_memorization_helper/tilawa/follower.dart';
-import 'package:quran_memorization_helper/tilawa/listener.dart';
 import 'package:quran_memorization_helper/tilawa/model_files.dart';
+import 'package:quran_memorization_helper/tilawa/recitation.dart';
 import 'package:quran_memorization_helper/utils/utils.dart';
-import 'package:record/record.dart';
-import 'package:wakelock_plus/wakelock_plus.dart';
-
-enum _Source { none, mic, wav }
 
 class TilawaTestPage extends StatefulWidget {
   const TilawaTestPage({super.key});
@@ -31,159 +21,56 @@ class TilawaTestPage extends StatefulWidget {
 }
 
 class _TilawaTestPageState extends State<TilawaTestPage> {
-  String _status = 'Checking files…';
-  double? _downloadProgress;
-  bool _ready = false;
-
-  ModelManifest? _manifest;
-  OrtSession? _session;
-  Reference? _reference;
+  final Recitation _rec = Recitation.instance;
+  bool? _modelPresent;
+  String? _message;
 
   // Where the search prefers to find the reciter: starts at the page open in the reader.
   late int _surah;
   late int _ayah; // 0-based within the surah
 
-  _Source _source = _Source.none;
-  PhonemeListener? _listener;
-  WordFollower? _follower;
-  WordPos? _pos;
-  bool _hideWords = false;
-  final StringBuffer _phonemes = StringBuffer();
-
-  // Audio waiting to be processed. Processing runs one batch at a time.
-  final List<Float32List> _pending = [];
-  bool _busy = false;
-  int _pendingSamples = 0;
-
-  final AudioRecorder _recorder = AudioRecorder();
-  StreamSubscription<Uint8List>? _micSub;
-  int? _oddByte;
-  Timer? _wavTimer;
-
   @override
   void initState() {
     super.initState();
-    final a = _firstAyahOfVisiblePage();
+    final a =
+        firstAyahOfPage(
+          Settings.instance.currentReadingPage,
+          Settings.instance.mushaf,
+        ) ??
+        0;
     _surah = surahForAyah(a);
     _ayah = toSurahAyahOffset(_surah, a);
-    _init();
+    _rec.addListener(_onChanged);
+    _rec.modelPresent().then((v) => setState(() => _modelPresent = v));
   }
 
-  /// First ayah of the page open in the reader.
-  static int _firstAyahOfVisiblePage() {
-    final pages = switch (Settings.instance.mushaf) {
-      Mushaf.Indopak16Line => pages16Indopak,
-      Mushaf.Uthmani15Line => pages15Uthmani,
-      Mushaf.Indopak15Line => pages15Indopak,
-      Mushaf.Indopak13Line => pages13Indopak,
-    };
-    final i = Settings.instance.currentReadingPage.clamp(0, pages.length - 1);
-    for (final l in pages[i].lines) {
-      if (l.ayahIdx >= 0) return l.ayahIdx;
-    }
-    return 0;
+  @override
+  void dispose() {
+    _rec.removeListener(_onChanged);
+    super.dispose();
   }
 
-  Future<void> _init() async {
-    if (!await modelPresent()) {
-      setState(() => _status = 'Model not downloaded yet.');
-      return;
-    }
-    await _load();
+  void _onChanged() {
+    final e = _rec.error;
+    if (e != null) _message = 'Error: $e';
+    setState(() {});
   }
 
-  Future<void> _download() async {
-    setState(() {
-      _status = 'Downloading…';
-      _downloadProgress = 0;
-    });
+  int get _hintAyah => toAbsoluteAyahOffset(_surah, _ayah);
+
+  Future<void> _run(Future<void> Function() f) async {
+    setState(() => _message = null);
     try {
-      await downloadModel((p) => setState(() => _downloadProgress = p));
+      await f();
     } catch (e) {
-      setState(() {
-        _status = 'Download failed: $e';
-        _downloadProgress = null;
-      });
-      return;
-    }
-    setState(() => _downloadProgress = null);
-    await _load();
-  }
-
-  Future<void> _load() async {
-    try {
-      setState(() => _status = 'Loading model…');
-      final sw = Stopwatch()..start();
-      _manifest = await ModelManifest.loadLite();
-      _session = await OnnxRuntime().createSession(
-        (await modelFile()).path,
-        options: OrtSessionOptions(intraOpNumThreads: 2),
-      );
-      final modelMs = sw.elapsedMilliseconds;
-      setState(() => _status = 'Loading reference…');
-      _reference = await Reference.load(_manifest!.tokens, [
-        for (int s = 0; s < 114; s++) toAbsoluteAyahOffset(s, 0),
-      ]);
-      setState(() {
-        _ready = true;
-        _status =
-            'Ready (${_manifest!.id}; model ${modelMs}ms, total ${sw.elapsedMilliseconds}ms)';
-      });
-    } catch (e) {
-      setState(() => _status = 'Load failed: $e');
+      setState(() => _message = 'Error: $e');
     }
   }
 
-  int get _startAyahAbs => toAbsoluteAyahOffset(_surah, _ayah);
-
-  Future<void> _beginSession() async {
-    await _listener?.dispose();
-    _listener = await PhonemeListener.create(_manifest!, _session!);
-    _follower = WordFollower(
-      _reference!,
-      _manifest!.tokens,
-      hintAyah: _startAyahAbs,
-    );
-    _pos = null;
-    _phonemes.clear();
-    _pending.clear();
-    _pendingSamples = 0;
-    _oddByte = null;
-    WakelockPlus.enable();
-  }
-
-  Future<void> _startMic() async {
-    if (!await _recorder.hasPermission()) {
-      setState(() => _status = 'No microphone permission');
-      return;
-    }
-    await _beginSession();
-    final stream = await _recorder.startStream(
-      const RecordConfig(
-        encoder: AudioEncoder.pcm16bits,
-        sampleRate: 16000,
-        numChannels: 1,
-      ),
-    );
-    _micSub = stream.listen(_onPcmBytes);
-    setState(() => _source = _Source.mic);
-  }
-
-  void _onPcmBytes(Uint8List bytes) {
-    // PCM16 little-endian; a chunk can end in the middle of a sample.
-    final b = BytesBuilder(copy: false);
-    if (_oddByte != null) b.addByte(_oddByte!);
-    b.add(bytes);
-    final all = b.takeBytes();
-    final n = all.length ~/ 2;
-    _oddByte = all.length.isOdd ? all.last : null;
-    final data = ByteData.sublistView(all);
-    final f = Float32List(n);
-    for (int i = 0; i < n; i++) {
-      f[i] = data.getInt16(i * 2, Endian.little) / 32768.0;
-    }
-    _enqueue(f);
-  }
+  Future<void> _download() => _run(() async {
+    await _rec.downloadModel();
+    _modelPresent = await _rec.modelPresent();
+  });
 
   Future<void> _playWav() async {
     final res = await FilePicker.platform.pickFiles(
@@ -192,102 +79,29 @@ class _TilawaTestPageState extends State<TilawaTestPage> {
     );
     final path = res?.files.single.path;
     if (path == null) return;
-    final Float32List samples;
-    try {
-      samples = readWav16k(File(path).readAsBytesSync());
-    } catch (e) {
-      setState(() => _status = 'WAV: $e');
-      return;
-    }
-    await _beginSession();
-    setState(() => _source = _Source.wav);
-    // Feed it in real time, 100 ms at a time, like a microphone.
-    int off = 0;
-    _wavTimer = Timer.periodic(const Duration(milliseconds: 100), (t) {
-      final end = (off + 1600).clamp(0, samples.length);
-      _enqueue(Float32List.sublistView(samples, off, end));
-      off = end;
-      if (off >= samples.length) {
-        t.cancel();
-        _wavTimer = null;
-      }
+    await _run(() async {
+      final samples = readWav16k(File(path).readAsBytesSync());
+      await _rec.startSamples(samples, hintAyah: _hintAyah);
     });
-  }
-
-  Future<void> _stop() async {
-    _wavTimer?.cancel();
-    _wavTimer = null;
-    await _micSub?.cancel();
-    _micSub = null;
-    if (await _recorder.isRecording()) await _recorder.stop();
-    WakelockPlus.disable();
-    setState(() => _source = _Source.none);
-  }
-
-  void _enqueue(Float32List f) {
-    _pending.add(f);
-    _pendingSamples += f.length;
-    _pump();
-  }
-
-  Future<void> _pump() async {
-    if (_busy) return;
-    _busy = true;
-    try {
-      while (_pending.isNotEmpty && _listener != null) {
-        final all = Float32List(_pendingSamples);
-        int o = 0;
-        for (final p in _pending) {
-          all.setAll(o, p);
-          o += p.length;
-        }
-        _pending.clear();
-        _pendingSamples = 0;
-        final ph = await _listener!.push(all);
-        if (ph.isEmpty) continue;
-        final tokens = _manifest!.tokens;
-        for (final p in ph) {
-          _phonemes.write(tokens[p.id - 1]);
-        }
-        // Word boundaries and `foreign` aren't in the expected phonemes.
-        final ids = [
-          for (final p in ph)
-            if (tokens[p.id - 1] != '|' && tokens[p.id - 1] != '~') p.id,
-        ];
-        _follower!.push(ids);
-        if (!mounted) return;
-        setState(() => _pos = _follower!.current);
-      }
-    } catch (e) {
-      if (mounted) setState(() => _status = 'Error: $e');
-      await _stop();
-    } finally {
-      _busy = false;
-    }
-  }
-
-  @override
-  void dispose() {
-    _wavTimer?.cancel();
-    _micSub?.cancel();
-    _recorder.dispose();
-    _listener?.dispose();
-    _session?.close();
-    WakelockPlus.disable();
-    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final status = _rec.status;
     return Scaffold(
       appBar: AppBar(title: const Text('Tilawa test')),
       body: ListView(
         padding: const EdgeInsets.all(12),
         children: [
-          Text(_status),
-          if (_downloadProgress != null)
-            LinearProgressIndicator(value: _downloadProgress),
-          if (!_ready && _downloadProgress == null && _manifest == null)
+          Text(
+            'Status: ${status.name}'
+            '${_rec.loadInfo != null ? ' (${_rec.loadInfo})' : ''}',
+          ),
+          if (_message != null)
+            Text(_message!, style: const TextStyle(color: Colors.red)),
+          if (_rec.downloadProgress != null)
+            LinearProgressIndicator(value: _rec.downloadProgress),
+          if (_modelPresent == false && status == RecitationStatus.idle)
             Align(
               alignment: Alignment.centerLeft,
               child: TextButton(
@@ -297,17 +111,17 @@ class _TilawaTestPageState extends State<TilawaTestPage> {
                 ),
               ),
             ),
-          if (_ready) ..._controls(),
-          if (_ready) _debug(),
-          if (_ready) const Divider(),
-          if (_ready) ..._passage(),
+          if (_modelPresent == true) ..._controls(),
+          if (_modelPresent == true) _debug(),
+          if (_modelPresent == true) const Divider(),
+          if (_modelPresent == true) ..._passage(),
         ],
       ),
     );
   }
 
   List<Widget> _controls() {
-    final idle = _source == _Source.none;
+    final idle = _rec.status == RecitationStatus.idle;
     final ayahCount = surahDataForIdx(_surah).ayahCount;
     return [
       Row(
@@ -345,7 +159,7 @@ class _TilawaTestPageState extends State<TilawaTestPage> {
         children: [
           if (idle)
             FilledButton.icon(
-              onPressed: _startMic,
+              onPressed: () => _run(() => _rec.startMic(hintAyah: _hintAyah)),
               icon: const Icon(Icons.mic),
               label: const Text('Recite'),
             ),
@@ -355,9 +169,9 @@ class _TilawaTestPageState extends State<TilawaTestPage> {
               icon: const Icon(Icons.audio_file),
               label: const Text('WAV file'),
             ),
-          if (!idle)
+          if (_rec.active)
             FilledButton.icon(
-              onPressed: _stop,
+              onPressed: _rec.stop,
               icon: const Icon(Icons.stop),
               label: const Text('Stop'),
             ),
@@ -367,87 +181,85 @@ class _TilawaTestPageState extends State<TilawaTestPage> {
         contentPadding: EdgeInsets.zero,
         controlAffinity: ListTileControlAffinity.leading,
         title: const Text('Hide words (they appear as you recite)'),
-        value: _hideWords,
-        onChanged: (v) => setState(() => _hideWords = v!),
+        value: _rec.hideWords,
+        onChanged: (v) => _rec.hideWords = v!,
       ),
     ];
   }
 
   Widget _debug() {
-    final l = _listener;
-    final rtf =
-        l == null || l.audioMs == 0
-            ? '-'
-            : (l.inference.elapsedMilliseconds / l.audioMs).toStringAsFixed(3);
-    final s = _phonemes.toString();
-    final tail = s.length > 80 ? s.substring(s.length - 80) : s;
-    return DefaultTextStyle.merge(
-      style: const TextStyle(fontSize: 12, color: Colors.grey),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'audio ${((l?.audioMs ?? 0) / 1000).toStringAsFixed(1)}s · '
-            'inference RTF $rtf · '
-            'match cost ${_follower?.lastCost.toStringAsFixed(2) ?? '-'}',
+    return ValueListenableBuilder<int>(
+      valueListenable: _rec.debugTick,
+      builder: (context, _, _) {
+        final l = _rec.listener;
+        final rtf =
+            l == null || l.audioMs == 0
+                ? '-'
+                : (l.inference.elapsedMilliseconds / l.audioMs).toStringAsFixed(
+                  3,
+                );
+        final s = _rec.phonemes.toString();
+        final tail = s.length > 80 ? s.substring(s.length - 80) : s;
+        return DefaultTextStyle.merge(
+          style: const TextStyle(fontSize: 12, color: Colors.grey),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'audio ${((l?.audioMs ?? 0) / 1000).toStringAsFixed(1)}s · '
+                'inference RTF $rtf · '
+                'match cost ${_rec.follower?.lastCost.toStringAsFixed(2) ?? '-'}',
+              ),
+              Directionality(
+                textDirection: TextDirection.rtl,
+                child: Text(tail, maxLines: 2),
+              ),
+            ],
           ),
-          Directionality(
-            textDirection: TextDirection.rtl,
-            child: Text(tail, maxLines: 2),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 
   List<Widget> _passage() {
-    final pos = _pos;
-    final widgets = <Widget>[];
+    final pos = _rec.position;
     if (pos == null) {
-      final searching = _source != _Source.none;
-      widgets.add(
+      return [
         Text(
-          searching
+          _rec.active
               ? 'Searching the whole Quran… (ties go to the ayah nearest the selection above)'
               : 'Recite anywhere; the first match locks the position.',
         ),
-      );
-      return widgets;
+      ];
     }
-    final first = pos.ayah;
+    final widgets = <Widget>[];
     if (pos.basmala) {
       final basmala = 'بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ'.split(' ');
       widgets.add(
         _ayahWords(
           basmala,
-          'Basmala (surah ${surahForAyah(first) + 1})',
-          (i) => i == pos.word ? _WordState.current : _WordState.recited,
+          'Basmala (surah ${surahForAyah(pos.ayah) + 1})',
+          (i) => i == pos.word ? WordDisplay.current : WordDisplay.normal,
         ),
       );
     }
-    final f = _follower!;
-    for (int a = first; a < first + 3 && a < 6236; a++) {
+    for (int a = pos.ayah; a < pos.ayah + 3 && a < 6236; a++) {
       final s = surahForAyah(a);
-      final label = '${s + 1}:${toSurahAyahOffset(s, a) + 1}';
       final words =
           QuranText.instance
               .ayahText(a)
-              .split('\u200c')
+              .split('‌')
               .where((w) => w.isNotEmpty)
               .toList();
       widgets.add(
-        _ayahWords(words, label, (i) {
-          if (words[i].contains('\u06dd')) return _WordState.recited;
-          final k = WordFollower.wordKey(a, i);
-          if (!pos.basmala && pos.ayah == a && pos.word == i) {
-            return f.hinted.contains(k)
-                ? _WordState.hinted
-                : _WordState.current;
-          }
-          if (f.hinted.contains(k)) return _WordState.hinted;
-          if (f.revealed.contains(k)) return _WordState.recited;
-          return _hideWords ? _WordState.hidden : _WordState.notYet;
-        }),
+        _ayahWords(
+          words,
+          '${s + 1}:${toSurahAyahOffset(s, a) + 1}',
+          (i) =>
+              words[i].contains('۝')
+                  ? WordDisplay.normal
+                  : _rec.wordDisplay(a, i),
+        ),
       );
     }
     return widgets;
@@ -456,23 +268,9 @@ class _TilawaTestPageState extends State<TilawaTestPage> {
   Widget _ayahWords(
     List<String> words,
     String label,
-    _WordState Function(int) stateOf,
+    WordDisplay Function(int) displayOf,
   ) {
     final theme = Theme.of(context);
-    final dark = theme.brightness == Brightness.dark;
-    TextStyle? styleFor(_WordState st) => switch (st) {
-      _WordState.current => TextStyle(
-        backgroundColor: theme.colorScheme.primaryContainer,
-        color: theme.colorScheme.onPrimaryContainer,
-      ),
-      _WordState.hinted => TextStyle(
-        color: Colors.red,
-        backgroundColor: dark ? Colors.red.withAlpha(80) : Colors.red.shade100,
-      ),
-      // Transparent keeps the word's width, so the line doesn't reflow as words appear.
-      _WordState.hidden => const TextStyle(color: Colors.transparent),
-      _WordState.recited || _WordState.notYet => null,
-    };
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Column(
@@ -485,7 +283,10 @@ class _TilawaTestPageState extends State<TilawaTestPage> {
               TextSpan(
                 children: [
                   for (int i = 0; i < words.length; i++)
-                    TextSpan(text: '${words[i]} ', style: styleFor(stateOf(i))),
+                    TextSpan(
+                      text: '${words[i]} ',
+                      style: recitationWordStyle(displayOf(i), theme),
+                    ),
                 ],
               ),
               style: TextStyle(
@@ -500,8 +301,6 @@ class _TilawaTestPageState extends State<TilawaTestPage> {
     );
   }
 }
-
-enum _WordState { notYet, hidden, recited, current, hinted }
 
 /// Reads a PCM16 WAV file and returns its first channel at 16 kHz (linear resampling).
 Float32List readWav16k(Uint8List bytes) {

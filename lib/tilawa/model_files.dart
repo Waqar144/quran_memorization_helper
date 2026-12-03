@@ -24,10 +24,10 @@ Future<Directory> tilawaDir() async {
 Future<File> modelFile() async =>
     File('${(await tilawaDir()).path}/model.onnx');
 
-Future<bool> modelPresent() async => (await modelFile()).existsSync();
+Future<bool> modelPresentOnDisk() async => (await modelFile()).existsSync();
 
 /// Downloads the model if missing. `onProgress` gets a fraction in [0, 1].
-Future<void> downloadModel(void Function(double) onProgress) async {
+Future<void> downloadModelFile(void Function(double) onProgress) async {
   final client = HttpClient();
   try {
     final model = await modelFile();
