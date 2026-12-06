@@ -717,7 +717,19 @@ class _ReadQuranWidget extends State<ReadQuranWidget>
     return pageLines;
   }
 
-  Widget _getPageWidget(int index) {
+  static int _numPageLinesForMushaf(Mushaf mushaf) {
+    return switch (mushaf) {
+      Mushaf.Indopak16Line => 16,
+      Mushaf.Indopak15Line || Mushaf.Uthmani15Line => 15,
+      Mushaf.Indopak13Line => 13,
+    };
+  }
+
+  Widget _getPageWidget(
+    int index, {
+    double? fixedRowHeight,
+    bool embeddedInScrollView = false,
+  }) {
     if (index >= _pages.length || index < 0) {
       return const SizedBox.shrink();
     }
@@ -748,6 +760,8 @@ class _ReadQuranWidget extends State<ReadQuranWidget>
         }
       },
       ayahsToHighlight: ayahsToHighlight,
+      fixedRowHeight: fixedRowHeight,
+      embeddedInScrollView: embeddedInScrollView,
     );
   }
 
@@ -763,55 +777,117 @@ class _ReadQuranWidget extends State<ReadQuranWidget>
         }
         final bool isDualPage = snapshot.data is List<(int, int)>;
 
-        return SizedBox(
-          height: _availableHeight(context) * _heightMultiplier(),
-          child: NotificationListener<OverscrollNotification>(
-            onNotification: (noti) {
-              if (noti.depth == 0) {
-                int dir = noti.overscroll >= 0 ? 1 : -1;
-                bool lastpage = dir < 0;
-                if (lastpage) {
-                  widget.pageController.jumpToPage(_pages.length - 1);
-                } else {
-                  widget.pageController.jumpToPage(0);
-                }
-              }
-              return false;
-            },
-            child: PageView.builder(
-              onPageChanged: (newPage) {
-                // reset vertical scroll only if in reflow mode
-                // because otherwise its annoying as we usually
-                // have vertical scroll of 1 line and the user
-                // keeps scrolling that 1 line again and again
-                if (Settings.instance.reflowMode) {
-                  widget.verticalScrollResetFn();
-                }
-                widget.pageChangedCallback(newPage);
-              },
-              controller: widget.pageController,
-              reverse: true,
-              itemCount: isDualPage ? _dualPages.length : _pages.length,
-              scrollBehavior:
-                  const ScrollBehavior()..copyWith(overscroll: false),
-              itemBuilder: (ctx, index) {
-                if (isDualPage) {
-                  final (first, second) = _dualPages[index];
-                  return SizedBox(
-                    width: MediaQuery.widthOf(context),
-                    child: Row(
-                      children: [
-                        Expanded(child: _getPageWidget(first)),
-                        Expanded(child: _getPageWidget(second)),
-                      ],
-                    ),
-                  );
-                } else {
-                  return ExcludeSemantics(child: _getPageWidget(index));
-                }
-              },
-            ),
-          ),
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final baseHeight =
+                constraints.hasBoundedHeight
+                    ? constraints.maxHeight
+                    : _availableHeight(context);
+            final pageViewHeight = baseHeight * _heightMultiplier();
+
+            double? dualRowHeight;
+            bool dualNeedsScroll = false;
+            if (isDualPage && !Settings.instance.reflowMode) {
+              final mushaf = Settings.instance.mushaf;
+              final numLines = _numPageLinesForMushaf(mushaf);
+              final dividerCount = isIndoPak(mushaf) ? numLines + 1 : 2;
+              const double topBorderHeight = 16.0;
+              final usableHeight =
+                  baseHeight - (dividerCount + 2 + topBorderHeight);
+              final naturalRowHeight = usableHeight / numLines;
+              // Scroll both pages together only when the screen is too short
+              // (e.g. phone rotated to landscape); tablets/desktop stay unscrollable.
+              const double minReadableRowHeight = 30.0;
+              const double scrolledDualRowHeight = 32.0;
+              dualNeedsScroll = naturalRowHeight < minReadableRowHeight;
+              dualRowHeight =
+                  dualNeedsScroll
+                      ? scrolledDualRowHeight
+                      : max(naturalRowHeight, 10.0);
+            }
+
+            return SizedBox(
+              height: pageViewHeight,
+              child: NotificationListener<OverscrollNotification>(
+                onNotification: (noti) {
+                  if (noti.depth == 0) {
+                    int dir = noti.overscroll >= 0 ? 1 : -1;
+                    bool lastpage = dir < 0;
+                    if (lastpage) {
+                      widget.pageController.jumpToPage(_pages.length - 1);
+                    } else {
+                      widget.pageController.jumpToPage(0);
+                    }
+                  }
+                  return false;
+                },
+                child: PageView.builder(
+                  onPageChanged: (newPage) {
+                    // reset vertical scroll only if in reflow mode
+                    // because otherwise its annoying as we usually
+                    // have vertical scroll of 1 line and the user
+                    // keeps scrolling that 1 line again and again
+                    if (Settings.instance.reflowMode) {
+                      widget.verticalScrollResetFn();
+                    }
+                    widget.pageChangedCallback(newPage);
+                  },
+                  controller: widget.pageController,
+                  reverse: true,
+                  itemCount: isDualPage ? _dualPages.length : _pages.length,
+                  scrollBehavior:
+                      const ScrollBehavior()..copyWith(overscroll: false),
+                  itemBuilder: (ctx, index) {
+                    if (isDualPage) {
+                      final (first, second) = _dualPages[index];
+                      if (dualNeedsScroll) {
+                        return SingleChildScrollView(
+                          physics: const ClampingScrollPhysics(),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: _getPageWidget(
+                                  first,
+                                  fixedRowHeight: dualRowHeight,
+                                  embeddedInScrollView: true,
+                                ),
+                              ),
+                              Expanded(
+                                child: _getPageWidget(
+                                  second,
+                                  fixedRowHeight: dualRowHeight,
+                                  embeddedInScrollView: true,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }
+                      return Row(
+                        children: [
+                          Expanded(
+                            child: _getPageWidget(
+                              first,
+                              fixedRowHeight: dualRowHeight,
+                            ),
+                          ),
+                          Expanded(
+                            child: _getPageWidget(
+                              second,
+                              fixedRowHeight: dualRowHeight,
+                            ),
+                          ),
+                        ],
+                      );
+                    } else {
+                      return ExcludeSemantics(child: _getPageWidget(index));
+                    }
+                  },
+                ),
+              ),
+            );
+          },
         );
       },
     );
@@ -829,6 +905,8 @@ class PageWidget extends StatefulWidget {
   final bool Function() isBookmarked;
   final void Function() onToggleBookmark;
   final List<int>? ayahsToHighlight;
+  final double? fixedRowHeight;
+  final bool embeddedInScrollView;
 
   const PageWidget(
     this.pageIndex,
@@ -841,6 +919,8 @@ class PageWidget extends StatefulWidget {
     required this.isBookmarked,
     required this.onToggleBookmark,
     required this.ayahsToHighlight,
+    this.fixedRowHeight,
+    this.embeddedInScrollView = false,
     super.key,
   });
 
@@ -1357,12 +1437,7 @@ class _PageWidgetState extends State<PageWidget> {
     return widgets;
   }
 
-  static double _textFontSize() {
-    // print("_textFontSize: ${Settings.instance.fixedLayoutFontSize}");
-    return Settings.instance.fixedLayoutFontSize;
-  }
-
-  List<Widget> _pageLines(double rowHeight) {
+  List<Widget> _pageLines(double rowHeight, double textWidth) {
     int lastAyah = -1;
     List<(int, int, int, Ayat?, bool)> ayahData = [];
     final colorMutashabihat = Settings.instance.colorMutashabihat;
@@ -1401,10 +1476,10 @@ class _PageWidgetState extends State<PageWidget> {
       return _reflowModeText(rowHeight, ayahData, themeData);
     }
 
-    List<Widget> widgets = [];
     const divider = Divider(color: Colors.grey, height: 1);
-    final bigScreen = isBigScreen();
-    final defaultTextStyle = _getQuranTextStyle(_textFontSize());
+    final baseFontSize = Settings.defaultTextFontSize();
+    final zoomFactor = Settings.instance.fixedLayoutFontSize / baseFontSize;
+    final defaultTextStyle = _getQuranTextStyle(baseFontSize);
 
     final mushaf = Settings.instance.mushaf;
     final isIndoPk = isIndoPak(mushaf);
@@ -1415,6 +1490,54 @@ class _PageWidgetState extends State<PageWidget> {
         vertical: BorderSide(color: themeData.dividerColor, width: 1),
       ),
     );
+
+    // Pre-build line word lists and measure natural widths (warming the shared
+    // word painter cache) to pick one uniform scale across the entire page.
+    final builtLines = List<({List<QuranLineWord> words, bool centered})?>.filled(
+      widget._pageLines.length,
+      null,
+      growable: false,
+    );
+    final justifiedWidths = <double>[];
+    final allWidths = <double>[];
+
+    for (final (idx, l) in widget._pageLines.indexed) {
+      if (l.lineAyahs.first.ayahIndex < 0) continue;
+      final lineWords = _buildLineWords(l, ayahData, themeData, mushaf);
+      final centered =
+          isFirstTwoPages || isSurahLastLine(widget.pageIndex, idx, mushaf);
+      builtLines[idx] = (words: lineWords, centered: centered);
+      if (lineWords.isNotEmpty) {
+        final w = QuranWordPainterCache.measureNaturalWidth(
+          lineWords,
+          defaultTextStyle,
+        );
+        allWidths.add(w);
+        if (!centered && lineWords.length >= 4) {
+          justifiedWidths.add(w);
+        }
+      }
+    }
+
+    final targetFillWidth = min(textWidth, RenderQuranLine.maxJustifyWidth);
+    final visualHeight = RenderQuranLine.visualLineHeight(defaultTextStyle);
+    final scaleY = visualHeight > 0 ? (rowHeight / visualHeight) : 1.0;
+
+    final refPool = justifiedWidths.isNotEmpty ? justifiedWidths : allWidths;
+    double uniformScale = scaleY;
+    if (refPool.isNotEmpty) {
+      refPool.sort((a, b) => b.compareTo(a));
+      // Use the 2nd-widest line on full pages so one outlier dense line doesn't
+      // drag down the entire page, while ~95% of lines render identically.
+      final refWidth = refPool.length >= 6 ? refPool[1] : refPool[0];
+      if (refWidth > 0) {
+        uniformScale = min(scaleY, targetFillWidth / refWidth);
+      }
+    }
+    final pageMaxScale = uniformScale * zoomFactor;
+
+    List<Widget> widgets = [];
+    const double innerPadding = 3;
 
     for (final (idx, l) in widget._pageLines.indexed) {
       if (l.lineAyahs.first.ayahIndex < 0) {
@@ -1427,23 +1550,23 @@ class _PageWidgetState extends State<PageWidget> {
       // except first line, as its the top border of page
       if (!isIndoPk && idx == 0) widgets.add(divider);
 
-      const double padding = 4;
-      final lineWords = _buildLineWords(l, ayahData, themeData, mushaf);
-      final centered =
-          isFirstTwoPages || isSurahLastLine(widget.pageIndex, idx, mushaf);
-
+      final built = builtLines[idx]!;
       widgets.add(
         Container(
           height: rowHeight,
           width: double.infinity,
-          padding: const EdgeInsets.only(left: padding, right: padding),
+          padding: const EdgeInsets.only(
+            left: innerPadding,
+            right: innerPadding,
+          ),
           decoration: leftRightBorder,
           child: QuranLine(
-            words: lineWords,
+            words: built.words,
             baseStyle: defaultTextStyle,
             lineHeight: rowHeight,
-            centered: centered,
-            allowScaleUp: bigScreen,
+            centered: built.centered,
+            allowScaleUp: true,
+            maxScale: pageMaxScale,
             onWordTapped: widget.onAyahTapped,
             onRukuTapped: _onRukuTapped,
           ),
@@ -1460,36 +1583,67 @@ class _PageWidgetState extends State<PageWidget> {
     // The spans from the previous build are being replaced
     _disposeRecognizers();
 
-    final numPageLines = switch (Settings.instance.mushaf) {
+    final mushaf = Settings.instance.mushaf;
+    final numPageLines = switch (mushaf) {
       Mushaf.Indopak16Line => 16,
       Mushaf.Indopak15Line || Mushaf.Uthmani15Line => 15,
       Mushaf.Indopak13Line => 13,
     };
 
-    final double topBorderHeight = 16.0;
+    const double topBorderHeight = 16.0;
+    const double outerPadding = 2;
+    const double innerPadding = 3;
+    const double borderWidth = 1;
 
-    final double height =
-        _availableHeight(context) -
-        ( /*divider between lines(1px)*/ numPageLines +
-            2 + // some extra space
-            /*topborder=*/ topBorderHeight);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double availWidth =
+            constraints.hasBoundedWidth
+                ? constraints.maxWidth
+                : MediaQuery.sizeOf(context).width;
+        final double availHeight =
+            constraints.hasBoundedHeight
+                ? constraints.maxHeight
+                : _availableHeight(context);
 
-    final double rowHeight = max((height / numPageLines), 10.0);
-    const double padding = 4;
-    return Padding(
-      padding: const EdgeInsets.only(left: padding, right: padding),
-      child: ListView(
-        physics: const ClampingScrollPhysics(),
-        children: [
+        final int dividerCount = isIndoPak(mushaf) ? numPageLines + 1 : 2;
+        final double height =
+            availHeight - (dividerCount + 2 + topBorderHeight);
+        final double rowHeight =
+            widget.fixedRowHeight ?? max((height / numPageLines), 10.0);
+        final double textWidth = max(
+          10.0,
+          availWidth - 2 * (outerPadding + innerPadding + borderWidth),
+        );
+
+        final children = <Widget>[
           // Top border
           _pageTopBorder(topBorderHeight),
           // Divider
           if (Settings.instance.reflowMode)
             const Divider(color: Colors.grey, height: 1),
           // The actual page text
-          ..._pageLines(rowHeight),
-        ],
-      ),
+          ..._pageLines(rowHeight, textWidth),
+        ];
+
+        return Padding(
+          padding: const EdgeInsets.only(
+            left: outerPadding,
+            right: outerPadding,
+          ),
+          child:
+              widget.embeddedInScrollView
+                  ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: children,
+                  )
+                  : ListView(
+                    physics: const ClampingScrollPhysics(),
+                    children: children,
+                  ),
+        );
+      },
     );
   }
 }

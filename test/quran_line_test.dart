@@ -365,9 +365,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(tapped.last, (0, 2, true));
 
-      // 2. Justified RTL line constrained vertically (rowHeight 44 < glyph height 60):
+      // 2. Justified RTL line constrained vertically (rowHeight 36 < visual height 43.75):
       // must STILL fill edge-to-edge after vertical scaling!
-      ro = await pumpLine(width: 368, centered: false, height: 44);
+      ro = await pumpLine(width: 368, centered: false, height: 36);
       expect(ro.debugScale, lessThan(1.0));
       expect(ro.wordRectAt(0).right, closeTo(368.0, 0.5));
       expect(ro.wordRectAt(4).left, closeTo(0.0, 0.5));
@@ -604,6 +604,76 @@ void main() {
       expect(QuranWordPainterCache.debugCachedCount, greaterThanOrEqualTo(2));
       roNullColor.dispose();
       roTransparent.dispose();
+
+      // 5. Visual vertical metrics & maxScale page-uniform sizing.
+      // At fontSize 25, Al Mushaf raw height is 60 dp (2.4x) while visual height
+      // is 43.75 dp (1.75x). In a 46 dp row, raw metrics would shrink scale to
+      // 46/60 = 0.767, whereas visual metrics allow scale >= 1.0.
+      const mushafStyle = TextStyle(fontFamily: 'Al Mushaf', fontSize: 25);
+      final sparseWords = const [
+        QuranLineWord(text: 'قَالُوا', ayahIndex: 0, wordIndex: 0, spaceAfter: true),
+        QuranLineWord(text: 'أَمَنَّا', ayahIndex: 0, wordIndex: 1, spaceAfter: true),
+        QuranLineWord(text: 'بِاللَّهِ', ayahIndex: 0, wordIndex: 2),
+      ];
+      final roVisual = RenderQuranLine(
+        words: sparseWords,
+        baseStyle: mushafStyle,
+        lineHeight: 46,
+        centered: false,
+        allowScaleUp: true,
+      );
+      roVisual.layout(const BoxConstraints.tightFor(width: 380, height: 46));
+      expect(roVisual.debugScale, greaterThan(1.0));
+      for (int i = 0; i < sparseWords.length; i++) {
+        final r = roVisual.wordRectAt(i);
+        expect(r.top, greaterThanOrEqualTo(-0.5));
+        expect(r.bottom, lessThanOrEqualTo(46.5));
+      }
+      roVisual.dispose();
+
+      // With maxScale set (e.g. page-uniform scale = 0.88), a normal justified line
+      // renders at exactly 0.88 and still spans edge-to-edge.
+      const normalLineWords = [
+        QuranLineWord(text: 'قَالُوا', ayahIndex: 0, wordIndex: 0, spaceAfter: true),
+        QuranLineWord(text: 'أَمَنَّا', ayahIndex: 0, wordIndex: 1, spaceAfter: true),
+        QuranLineWord(text: 'وَإِذَا', ayahIndex: 0, wordIndex: 2, spaceAfter: true),
+        QuranLineWord(text: 'خَلَا', ayahIndex: 0, wordIndex: 3, spaceAfter: true),
+        QuranLineWord(text: 'بَعْضُهُمْ', ayahIndex: 0, wordIndex: 4, spaceAfter: true),
+        QuranLineWord(text: 'إِلَى', ayahIndex: 0, wordIndex: 5, spaceAfter: true),
+        QuranLineWord(text: 'بَعْضٍ', ayahIndex: 0, wordIndex: 6),
+      ];
+      final roUniform = RenderQuranLine(
+        words: normalLineWords,
+        baseStyle: mushafStyle,
+        lineHeight: 46,
+        centered: false,
+        allowScaleUp: true,
+        maxScale: 0.88,
+      );
+      roUniform.layout(const BoxConstraints.tightFor(width: 380, height: 46));
+      expect(roUniform.debugScale, closeTo(0.88, 1e-6));
+      expect(roUniform.wordRectAt(0).right, closeTo(380, 1.0));
+      expect(
+        roUniform.wordRectAt(normalLineWords.length - 1).left,
+        closeTo(0, 1.0),
+      );
+      roUniform.dispose();
+
+      // measureNaturalWidth matches unscaled centered RenderQuranLine content width.
+      final measured = QuranWordPainterCache.measureNaturalWidth(
+        sparseWords,
+        mushafStyle,
+      );
+      final roCentered = RenderQuranLine(
+        words: sparseWords,
+        baseStyle: mushafStyle,
+        lineHeight: 60,
+        centered: true,
+        allowScaleUp: false,
+      );
+      roCentered.layout(const BoxConstraints.tightFor(width: 380, height: 60));
+      expect(measured, closeTo(roCentered.debugContentWidth, 1e-6));
+      roCentered.dispose();
     },
   );
 }

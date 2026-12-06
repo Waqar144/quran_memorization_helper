@@ -70,7 +70,7 @@ class Settings extends ChangeNotifier {
   }
 
   void resetFixedLayoutFont() {
-    _fixedLayoutFontSize = _defaultTextFontSize();
+    _fixedLayoutFontSize = defaultTextFontSize();
     notifyListeners();
     persist();
   }
@@ -163,11 +163,11 @@ class Settings extends ChangeNotifier {
     }
 
     _fixedLayoutFontSize =
-        json["fixedLayoutFontSize"] ?? _defaultTextFontSize();
+        json["fixedLayoutFontSize"] ?? defaultTextFontSize();
     if (_fixedLayoutFontSize < 12) {
-      _fixedLayoutFontSize = _defaultTextFontSize();
+      _fixedLayoutFontSize = defaultTextFontSize();
     } else if (_fixedLayoutFontSize > 48) {
-      _defaultTextFontSize();
+      _fixedLayoutFontSize = defaultTextFontSize();
     }
 
     if (currentReadingPara != null && oldCurrentReadingPage != null) {
@@ -219,17 +219,8 @@ class Settings extends ChangeNotifier {
     timer = Timer(Duration(seconds: seconds), saveToDisk);
   }
 
-  static double _defaultTextFontSize() {
-    if (isBigScreen()) {
-      if (Settings.instance.mushaf == Mushaf.Uthmani15Line) {
-        return 36.0;
-      }
-      return 34.0;
-    } else if (Settings.instance.mushaf == Mushaf.Uthmani15Line) {
-      return 28.0;
-    } else {
-      return 25.0;
-    }
+  static double defaultTextFontSize() {
+    return isBigScreen() ? 34.0 : 25.0;
   }
 
   Settings._private();

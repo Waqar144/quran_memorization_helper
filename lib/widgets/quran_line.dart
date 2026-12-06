@@ -154,6 +154,43 @@ class QuranWordPainterCache {
     return w;
   }
 
+  /// Minimum inter-word gap used when measuring dense lines or centered text.
+  ///
+  /// DigitalKhattIndoPak ("Al Mushaf") has an unusually wide space advance
+  /// (0.20 em vs Uthmani's 0.10 em); clamping the minimum gap to 0.13 em keeps
+  /// words clearly separated while freeing ~4–5% width for larger uniform text.
+  static double minWordGap(TextStyle baseStyle) {
+    final spaceW = spaceWidth(baseStyle);
+    if (baseStyle.fontFamily == 'Al Mushaf') {
+      final fontSize = baseStyle.fontSize ?? 24.0;
+      return math.min(spaceW, fontSize * 0.13);
+    }
+    return spaceW;
+  }
+
+  /// Measures the unscaled natural width of [words] under [baseStyle] while
+  /// warming this cache so subsequent [RenderQuranLine] layout hits the cache
+  /// with zero duplicate HarfBuzz shaping.
+  static double measureNaturalWidth(
+    List<QuranLineWord> words,
+    TextStyle baseStyle,
+  ) {
+    final n = words.length;
+    if (n == 0) return 0;
+    final minGap = minWordGap(baseStyle);
+    double total = 0;
+    for (int i = 0; i < n; i++) {
+      final w = words[i];
+      final entry = _acquire(w.text, baseStyle, w.textColor);
+      total += entry.width;
+      _release(entry);
+      if (i > 0 && (words[i - 1].spaceAfter || w.spaceBefore)) {
+        total += minGap;
+      }
+    }
+    return total;
+  }
+
   static void _evictIfNeeded() {
     if (_cache.length <= _maxEntries) return;
     final toRemove = <_WordCacheKey>[];
@@ -197,6 +234,7 @@ class QuranLine extends LeafRenderObjectWidget {
   final double lineHeight;
   final bool centered;
   final bool allowScaleUp;
+  final double? maxScale;
   final void Function(int ayahIndex, int wordIndex, bool longPress)?
   onWordTapped;
   final void Function(int ayahIndex)? onRukuTapped;
@@ -208,6 +246,7 @@ class QuranLine extends LeafRenderObjectWidget {
     required this.lineHeight,
     required this.centered,
     required this.allowScaleUp,
+    this.maxScale,
     this.onWordTapped,
     this.onRukuTapped,
   });
@@ -220,6 +259,7 @@ class QuranLine extends LeafRenderObjectWidget {
       lineHeight: lineHeight,
       centered: centered,
       allowScaleUp: allowScaleUp,
+      maxScale: maxScale,
       onWordTapped: onWordTapped,
       onRukuTapped: onRukuTapped,
     );
@@ -236,18 +276,53 @@ class QuranLine extends LeafRenderObjectWidget {
         lineHeight: lineHeight,
         centered: centered,
         allowScaleUp: allowScaleUp,
+        maxScale: maxScale,
       );
   }
 }
 
 class RenderQuranLine extends RenderBox {
-  static const double _maxJustifyWidth = 700.0;
+  static const double maxJustifyWidth = 700.0;
+
+  /// Visual ascent and descent factors (in ems) for bundled Mushaf fonts.
+  ///
+  /// Both DigitalKhatt fonts declare generous OS/2/hhea vertical metrics
+  /// (ascent=1.50, descent=0.70, lineGap=0.20 => 2.40 em total) while actual
+  /// glyph + harakat ink fits inside ~1.75 em (IndoPak) / ~1.84 em (Uthmani).
+  /// Trimming the unused top/bottom padding prevents artificial downscaling
+  /// without clipping glyphs.
+  static (double ascentFactor, double descentFactor)? _visualVerticalFactors(
+    String? fontFamily,
+  ) {
+    return switch (fontFamily) {
+      'Al Mushaf' => (1.20, 0.55),
+      'Uthmanic' => (1.24, 0.60),
+      _ => null,
+    };
+  }
+
+  /// Expected unscaled visual line height for [baseStyle].
+  static double visualLineHeight(TextStyle baseStyle) {
+    final fontSize = baseStyle.fontSize ?? 14.0;
+    final factors = _visualVerticalFactors(baseStyle.fontFamily);
+    if (factors != null) {
+      return fontSize * (factors.$1 + factors.$2);
+    }
+    final tp = TextPainter(
+      text: TextSpan(text: 'ا', style: baseStyle),
+      textDirection: TextDirection.rtl,
+    )..layout();
+    final h = tp.height;
+    tp.dispose();
+    return h;
+  }
 
   List<QuranLineWord> _words;
   TextStyle _baseStyle;
   double _lineHeight;
   bool _centered;
   bool _allowScaleUp;
+  double? _maxScale;
 
   void Function(int ayahIndex, int wordIndex, bool longPress)? onWordTapped;
   void Function(int ayahIndex)? onRukuTapped;
@@ -258,7 +333,8 @@ class RenderQuranLine extends RenderBox {
   List<double> _wordX = const [];
   List<double> _wordY = const [];
   double _contentWidth = 0;
-  double _contentHeight = 0;
+  double _visualTop = 0;
+  double _visualHeight = 0;
   double _scale = 1.0;
   double _offsetX = 0;
   double _offsetY = 0;
@@ -273,13 +349,15 @@ class RenderQuranLine extends RenderBox {
     required double lineHeight,
     required bool centered,
     required bool allowScaleUp,
+    double? maxScale,
     this.onWordTapped,
     this.onRukuTapped,
   }) : _words = words,
        _baseStyle = baseStyle,
        _lineHeight = lineHeight,
        _centered = centered,
-       _allowScaleUp = allowScaleUp {
+       _allowScaleUp = allowScaleUp,
+       _maxScale = maxScale {
     _recognizer = TapAndLongPressGestureRecognizer(
       onTap: _handleTap,
       onLongPress: _handleLongPress,
@@ -300,8 +378,8 @@ class RenderQuranLine extends RenderBox {
   Rect wordRectAt(int i) {
     final p = _painters[i];
     final left = _offsetX + _wordX[i] * _scale;
-    final top = _offsetY + _wordY[i] * _scale;
-    return Rect.fromLTWH(left, top, p.width * _scale, p.height * _scale);
+    final top = _offsetY + _visualTop * _scale;
+    return Rect.fromLTWH(left, top, p.width * _scale, _visualHeight * _scale);
   }
 
   void updateProperties({
@@ -310,6 +388,7 @@ class RenderQuranLine extends RenderBox {
     required double lineHeight,
     required bool centered,
     required bool allowScaleUp,
+    double? maxScale,
   }) {
     final styleChanged =
         baseStyle.fontFamily != _baseStyle.fontFamily ||
@@ -320,12 +399,14 @@ class RenderQuranLine extends RenderBox {
     final layoutFlagChanged =
         lineHeight != _lineHeight ||
         centered != _centered ||
-        allowScaleUp != _allowScaleUp;
+        allowScaleUp != _allowScaleUp ||
+        maxScale != _maxScale;
 
     _baseStyle = baseStyle;
     _lineHeight = lineHeight;
     _centered = centered;
     _allowScaleUp = allowScaleUp;
+    _maxScale = maxScale;
 
     if (styleChanged || words.length != _words.length) {
       _words = words;
@@ -405,7 +486,7 @@ class RenderQuranLine extends RenderBox {
     final requestedWidth =
         constraints.hasBoundedWidth
             ? constraints.maxWidth
-            : _maxJustifyWidth;
+            : maxJustifyWidth;
     final width = constraints.constrainWidth(requestedWidth);
     final height = constraints.constrainHeight(_lineHeight);
     size = Size(width, height);
@@ -415,7 +496,8 @@ class RenderQuranLine extends RenderBox {
       _wordX = const [];
       _wordY = const [];
       _contentWidth = 0;
-      _contentHeight = 0;
+      _visualTop = 0;
+      _visualHeight = 0;
       _scale = 1.0;
       _offsetX = 0;
       _offsetY = 0;
@@ -423,7 +505,7 @@ class RenderQuranLine extends RenderBox {
       return;
     }
 
-    final minGap = QuranWordPainterCache.spaceWidth(_baseStyle);
+    final minGap = QuranWordPainterCache.minWordGap(_baseStyle);
     double totalWordsWidth = 0;
     double maxAscent = 0;
     double maxDescent = 0;
@@ -440,17 +522,30 @@ class RenderQuranLine extends RenderBox {
       }
     }
 
+    final fontSize = _baseStyle.fontSize ?? 14.0;
+    final factors = _visualVerticalFactors(_baseStyle.fontFamily);
+    final visualAscent =
+        factors != null ? math.min(maxAscent, fontSize * factors.$1) : maxAscent;
+    final visualDescent =
+        factors != null
+            ? math.min(maxDescent, fontSize * factors.$2)
+            : maxDescent;
+    final visualTop = maxAscent - visualAscent;
+    final visualHeight = visualAscent + visualDescent;
+
     final naturalWidth = totalWordsWidth + gapCount * minGap;
-    final contentHeight = maxAscent + maxDescent;
-    final scaleY = contentHeight > 0 ? (height / contentHeight) : 1.0;
-    final vScale = _allowScaleUp ? scaleY : math.min(1.0, scaleY);
-    final targetFillWidth = math.min(width, _maxJustifyWidth);
-    // Account for vertical scaling so justified lines still span edge-to-edge
-    // after uniform scaling by vScale, while capping extreme inter-word gaps on
-    // vertically compressed (landscape) viewports.
+    final scaleY = visualHeight > 0 ? (height / visualHeight) : 1.0;
+    double upperScale = _allowScaleUp ? scaleY : math.min(1.0, scaleY);
+    if (_maxScale != null && _maxScale! > 0) {
+      upperScale = math.min(upperScale, _maxScale!);
+    }
+    final targetFillWidth = math.min(width, maxJustifyWidth);
+    // Account for vertical/page-uniform scaling so justified lines still span
+    // edge-to-edge after uniform scaling, while capping extreme inter-word gaps
+    // on vertically compressed viewports.
     final effectiveTargetWidth =
-        vScale > 0 ? (targetFillWidth / vScale) : targetFillWidth;
-    final maxJustifyGap = math.max(minGap, contentHeight * 1.5);
+        upperScale > 0 ? (targetFillWidth / upperScale) : targetFillWidth;
+    final maxJustifyGap = math.max(minGap, visualHeight * 1.5);
 
     double gap;
     double contentWidth;
@@ -466,15 +561,15 @@ class RenderQuranLine extends RenderBox {
     // Use targetFillWidth (capped at 700) for scaleX too so justified and dense
     // lines share identical margins on wide viewports (tablets / desktop).
     final scaleX = contentWidth > 0 ? (targetFillWidth / contentWidth) : 1.0;
-    final rawScale = math.min(scaleX, scaleY);
-    final scale = _allowScaleUp ? rawScale : math.min(1.0, rawScale);
+    final scale = math.min(scaleX, upperScale);
 
     _contentWidth = contentWidth;
-    _contentHeight = contentHeight;
+    _visualTop = visualTop;
+    _visualHeight = visualHeight;
     _scale = scale;
     _gap = gap;
     _offsetX = (width - contentWidth * scale) * 0.5;
-    _offsetY = (height - contentHeight * scale) * 0.5;
+    _offsetY = (height - visualHeight * scale) * 0.5 - visualTop * scale;
 
     final wx =
         _wordX.length == n ? _wordX : List<double>.filled(n, 0, growable: false);
@@ -529,7 +624,7 @@ class RenderQuranLine extends RenderBox {
       final left = _wordX[end];
       final right = _wordX[i] + _painters[i].width;
       canvas.drawRect(
-        Rect.fromLTRB(left, 0, right, _contentHeight),
+        Rect.fromLTRB(left, _visualTop, right, _visualTop + _visualHeight),
         bgPaint,
       );
       i = end + 1;
