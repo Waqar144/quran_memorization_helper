@@ -1,0 +1,1 @@
+-keep class com.wqar.quran_mem_helper.AudioCapture { *; }

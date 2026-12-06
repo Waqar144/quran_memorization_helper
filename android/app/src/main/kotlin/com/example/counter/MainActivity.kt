@@ -1,84 +1,150 @@
 package com.wqar.quran_mem_helper
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.annotation.NonNull
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
-import java.io.BufferedWriter
-import java.io.OutputStream
-import java.io.OutputStreamWriter
 import java.io.FileOutputStream
 
 class MainActivity : FlutterActivity() {
   private val CHANNEL_NAME = "org.quran_rev_helper/backupDB"
+  private val AUDIO_CHANNEL_NAME = "org.quran_rev_helper/tilawaAudio"
   private val WRITE_REQUEST_CODE = 101
+  private val RECORD_AUDIO_REQUEST_CODE = 102
   private lateinit var result: MethodChannel.Result
-    private lateinit var data: String
+  private lateinit var data: String
+  private var pendingMicPermResult: MethodChannel.Result? = null
+  private val audioCapture = AudioCapture()
 
-      override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
-        super.configureFlutterEngine(flutterEngine)
-        MethodChannel(
-          flutterEngine.dartExecutor.binaryMessenger,
-          CHANNEL_NAME
-        ).setMethodCallHandler { call, callResult ->
+  override fun onDestroy() {
+    audioCapture.stop()
+    super.onDestroy()
+  }
 
-          if (call.method == "backupDB") {
-            val jsonData = call.argument<String?>("data")
-            if (jsonData != null) {
-              result = callResult
-              data = jsonData
-              backupDatabase()
-            } else {
-              result.error("ERROR", "No data provided", null)
-            }
+  override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
+    super.configureFlutterEngine(flutterEngine)
+    MethodChannel(
+      flutterEngine.dartExecutor.binaryMessenger,
+      AUDIO_CHANNEL_NAME
+    ).setMethodCallHandler { call, callResult ->
+      when (call.method) {
+        "hasPermission" -> {
+          val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+          ) == PackageManager.PERMISSION_GRANTED
+          callResult.success(granted)
+        }
+        "requestPermission" -> {
+          val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+          ) == PackageManager.PERMISSION_GRANTED
+          if (granted) {
+            callResult.success(true)
           } else {
-            result.notImplemented()
+            pendingMicPermResult = callResult
+            ActivityCompat.requestPermissions(
+              this,
+              arrayOf(Manifest.permission.RECORD_AUDIO),
+              RECORD_AUDIO_REQUEST_CODE
+            )
           }
         }
-      }
-
-      private fun backupDatabase() {
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
-        intent.addCategory(Intent.CATEGORY_OPENABLE)
-        intent.type = "application/json"
-        intent.putExtra(Intent.EXTRA_TITLE, "quran_memorization_backup.json")
-        startActivityForResult(intent, WRITE_REQUEST_CODE)
-      }
-
-      override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        // Check which request we're responding to
-        if (requestCode == WRITE_REQUEST_CODE) {
-          // Make sure the request was successful
-          if (resultCode == Activity.RESULT_OK) {
-            val uri = data?.data
-            if (uri != null) {
-              writeInFile(uri)
-            } else {
-              result.error("ERROR", "No uri", null)
-            }
-          } else {
-            result.success("CANCELED")
+        "startCapture" -> {
+          try {
+            val handle = (call.argument<Number>("engineHandle") ?: 0L).toLong()
+            audioCapture.start(handle)
+            callResult.success(null)
+          } catch (e: Throwable) {
+            callResult.error("AUDIO_START_ERROR", e.message ?: "$e", null)
           }
         }
-      }
-
-      private fun writeInFile(uri: Uri){
-        try {
-          val outputStream = contentResolver.openOutputStream(uri) as FileOutputStream?
-          if (outputStream == null) {
-            result.error("ERROR", "Failed to get output stream", null)
-            return
-          }
-          outputStream.channel.truncate(0)
-          outputStream.write(data.toByteArray())
-          outputStream.close()
-          result.success("SUCCESS")
-        } catch (e:Exception){
-          result.error("ERROR", "Unable to write: $e", null)
+        "stopCapture" -> {
+          audioCapture.stop()
+          callResult.success(null)
         }
+        else -> callResult.notImplemented()
       }
+    }
+    MethodChannel(
+      flutterEngine.dartExecutor.binaryMessenger,
+      CHANNEL_NAME
+    ).setMethodCallHandler { call, callResult ->
+      if (call.method == "backupDB") {
+        val jsonData = call.argument<String?>("data")
+        if (jsonData != null) {
+          result = callResult
+          data = jsonData
+          backupDatabase()
+        } else {
+          result.error("ERROR", "No data provided", null)
+        }
+      } else {
+        callResult.notImplemented()
+      }
+    }
+  }
+
+  override fun onRequestPermissionsResult(
+    requestCode: Int,
+    permissions: Array<out String>,
+    grantResults: IntArray
+  ) {
+    if (requestCode == RECORD_AUDIO_REQUEST_CODE) {
+      val pending = pendingMicPermResult
+      pendingMicPermResult = null
+      val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+      pending?.success(granted)
+      return
+    }
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+  }
+
+  private fun backupDatabase() {
+    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+    intent.addCategory(Intent.CATEGORY_OPENABLE)
+    intent.type = "application/json"
+    intent.putExtra(Intent.EXTRA_TITLE, "quran_memorization_backup.json")
+    startActivityForResult(intent, WRITE_REQUEST_CODE)
+  }
+
+  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    super.onActivityResult(requestCode, resultCode, data)
+    if (requestCode == WRITE_REQUEST_CODE) {
+      if (resultCode == Activity.RESULT_OK) {
+        val uri = data?.data
+        if (uri != null) {
+          writeInFile(uri)
+        } else {
+          result.error("ERROR", "No uri", null)
+        }
+      } else {
+        result.success("CANCELED")
+      }
+    }
+  }
+
+  private fun writeInFile(uri: Uri) {
+    try {
+      val outputStream = contentResolver.openOutputStream(uri) as FileOutputStream?
+      if (outputStream == null) {
+        result.error("ERROR", "Failed to get output stream", null)
+        return
+      }
+      outputStream.channel.truncate(0)
+      outputStream.write(data.toByteArray())
+      outputStream.close()
+      result.success("SUCCESS")
+    } catch (e: Exception) {
+      result.error("ERROR", "Unable to write: $e", null)
+    }
+  }
 }
