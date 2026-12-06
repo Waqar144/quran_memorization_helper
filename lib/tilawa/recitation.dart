@@ -5,6 +5,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:quran_memorization_helper/models/settings.dart';
 import 'package:quran_memorization_helper/quran_data/fifteen_line_indopak_layout.dart';
@@ -24,28 +25,92 @@ enum RecitationStatus { idle, downloading, loading, searching, following }
 
 enum WordDisplay { normal, hidden, current, hinted }
 
+/// Handle returned by [Recitation.addRangeListener] for scoped line/page updates.
+class RecitationRangeSubscription {
+  final int minKey;
+  final int maxKey;
+  final VoidCallback _listener;
+  RecitationRangeSubscription._(this.minKey, this.maxKey, this._listener);
+}
+
 class Recitation extends ChangeNotifier {
   static final Recitation instance = Recitation._();
   Recitation._();
 
-  RecitationStatus _status = RecitationStatus.idle;
-  RecitationStatus get status => _status;
+  final ValueNotifier<RecitationStatus> _statusNotifier = ValueNotifier(
+    RecitationStatus.idle,
+  );
+  ValueListenable<RecitationStatus> get statusListenable => _statusNotifier;
+  RecitationStatus get status => _statusNotifier.value;
   bool get active =>
-      _status == RecitationStatus.searching ||
-      _status == RecitationStatus.following;
+      status == RecitationStatus.searching ||
+      status == RecitationStatus.following;
 
   /// Model download progress in [0, 1] while downloading.
-  double? downloadProgress;
+  final ValueNotifier<double?> _downloadProgressNotifier = ValueNotifier(null);
+  ValueListenable<double?> get downloadProgressListenable =>
+      _downloadProgressNotifier;
+  double? get downloadProgress => _downloadProgressNotifier.value;
 
   /// Why the last session stopped by itself, if it did; cleared when a session starts.
-  String? error;
+  final ValueNotifier<String?> _errorNotifier = ValueNotifier(null);
+  ValueListenable<String?> get errorListenable => _errorNotifier;
+  String? get error => _errorNotifier.value;
+  set error(String? v) => _errorNotifier.value = v;
 
-  bool _hideWords = false;
-  bool get hideWords => _hideWords;
+  final ValueNotifier<bool> _hideWordsNotifier = ValueNotifier(false);
+  ValueListenable<bool> get hideWordsListenable => _hideWordsNotifier;
+  bool get hideWords => _hideWordsNotifier.value;
   set hideWords(bool v) {
-    if (v == _hideWords) return;
-    _hideWords = v;
+    if (v == _hideWordsNotifier.value) return;
+    _hideWordsNotifier.value = v;
+    if (active) {
+      _notifyAllRangeListeners();
+    }
     notifyListeners();
+  }
+
+  /// Current matched word position; changes only when the matched word moves.
+  final ValueNotifier<WordPos?> _currentWordNotifier = ValueNotifier(null);
+  ValueListenable<WordPos?> get currentWordListenable => _currentWordNotifier;
+
+  final List<RecitationRangeSubscription> _rangeListeners = [];
+
+  /// Registers [listener] to be notified only when recitation display changes
+  /// touch a Tilawa word key in `[minKey, maxKey]` (or on global visibility changes
+  /// like session start/stop, initial lock, or toggling `hideWords`).
+  RecitationRangeSubscription addRangeListener(
+    int minKey,
+    int maxKey,
+    VoidCallback listener,
+  ) {
+    final sub = RecitationRangeSubscription._(minKey, maxKey, listener);
+    _rangeListeners.add(sub);
+    return sub;
+  }
+
+  void removeRangeListener(RecitationRangeSubscription sub) {
+    _rangeListeners.remove(sub);
+  }
+
+  void _notifyAllRangeListeners() {
+    if (_rangeListeners.isEmpty) return;
+    for (final sub in List<RecitationRangeSubscription>.of(_rangeListeners)) {
+      sub._listener();
+    }
+  }
+
+  void _notifyRangeListenersForKeys(List<int> keys) {
+    if (_rangeListeners.isEmpty || keys.isEmpty) return;
+    for (final sub in List<RecitationRangeSubscription>.of(_rangeListeners)) {
+      for (int i = 0; i < keys.length; i++) {
+        final k = keys[i];
+        if (k >= sub.minKey && k <= sub.maxKey) {
+          sub._listener();
+          break;
+        }
+      }
+    }
   }
 
   ModelManifest? _manifest;
@@ -70,7 +135,12 @@ class Recitation extends ChangeNotifier {
   bool _micActive = false;
 
   void _setStatus(RecitationStatus s) {
-    _status = s;
+    final wasActive = active;
+    _statusNotifier.value = s;
+    final isNowActive = active;
+    if (wasActive != isNowActive) {
+      _notifyAllRangeListeners();
+    }
     notifyListeners();
   }
 
@@ -78,14 +148,14 @@ class Recitation extends ChangeNotifier {
 
   Future<void> downloadModel() async {
     _setStatus(RecitationStatus.downloading);
-    downloadProgress = 0;
+    _downloadProgressNotifier.value = 0;
     try {
       await downloadModelFile((p) {
-        downloadProgress = p;
+        _downloadProgressNotifier.value = p;
         notifyListeners();
       });
     } finally {
-      downloadProgress = null;
+      _downloadProgressNotifier.value = null;
       _setStatus(RecitationStatus.idle);
     }
   }
@@ -137,6 +207,7 @@ class Recitation extends ChangeNotifier {
       hintAyah: hintAyah,
     );
     _lockStartKey = null;
+    _currentWordNotifier.value = null;
     error = null;
     phonemes.clear();
     _engine!.start(onStep: _onNativeStep, vadEnabled: vadEnabled);
@@ -201,7 +272,44 @@ class Recitation extends ChangeNotifier {
     }
     _engine?.stop();
     _follower = null;
-    if (_status != RecitationStatus.idle) _setStatus(RecitationStatus.idle);
+    _lockStartKey = null;
+    _currentWordNotifier.value = null;
+    if (status != RecitationStatus.idle) _setStatus(RecitationStatus.idle);
+  }
+
+  void _applyFollowerIds(List<int> ids) {
+    final f = _follower;
+    if (!active || f == null) return;
+    final changed = f.push(ids);
+    if (f.locked && status == RecitationStatus.searching) {
+      final p = f.current!;
+      _lockStartKey = WordFollower.wordKey(p.ayah, p.basmala ? 0 : p.word);
+      _statusNotifier.value = RecitationStatus.following;
+      _currentWordNotifier.value = p;
+      _notifyAllRangeListeners();
+      notifyListeners();
+    } else if (changed) {
+      _currentWordNotifier.value = f.current;
+      _notifyRangeListenersForKeys(f.lastChangedKeys);
+      notifyListeners();
+    }
+    debugTick.value++;
+  }
+
+  /// Starts a test recitation session backed by [follower] without native audio/ORT.
+  @visibleForTesting
+  void debugStartWithFollower(WordFollower follower) {
+    _follower = follower;
+    _lockStartKey = null;
+    _currentWordNotifier.value = null;
+    error = null;
+    _setStatus(RecitationStatus.searching);
+  }
+
+  /// Pushes decoded phoneme token IDs directly into the active follower in tests.
+  @visibleForTesting
+  void debugPushPhonemes(List<int> ids) {
+    _applyFollowerIds(ids);
   }
 
   void _onNativeStep(NativeStepEvent ev) {
@@ -222,23 +330,14 @@ class Recitation extends ChangeNotifier {
       }
     }
 
-    final changed = f.push(ids);
-    if (f.locked && _status == RecitationStatus.searching) {
-      final p = f.current!;
-      _lockStartKey = WordFollower.wordKey(p.ayah, p.basmala ? 0 : p.word);
-      _status = RecitationStatus.following;
-      notifyListeners();
-    } else if (changed) {
-      notifyListeners();
-    }
-    debugTick.value++;
+    _applyFollowerIds(ids);
   }
 
   /// How the reader should show word `word` (the app's word index) of absolute ayah `ayah`.
   WordDisplay wordDisplay(int ayah, int word) {
     final f = _follower;
     if (!active || f == null) return WordDisplay.normal;
-    final keys = _tilawaKeys(ayah, word);
+    final keys = tilawaKeys(ayah, word);
     final pos = f.current;
     if (pos != null &&
         !pos.basmala &&
@@ -248,7 +347,7 @@ class Recitation extends ChangeNotifier {
           : WordDisplay.current;
     }
     if (keys.any(f.hinted.contains)) return WordDisplay.hinted;
-    if (!_hideWords) return WordDisplay.normal;
+    if (!hideWords) return WordDisplay.normal;
     if (keys.any(f.revealed.contains)) return WordDisplay.normal;
     final start = _lockStartKey;
     if (start != null && keys.first < start) return WordDisplay.normal;
@@ -258,7 +357,7 @@ class Recitation extends ChangeNotifier {
   // 37:130: Tilawa splits إِلْ يَاسِينَ into two words; the app's text has one.
   static final int _ilYaseen = toAbsoluteAyahOffset(36, 129);
 
-  static List<int> _tilawaKeys(int ayah, int word) {
+  static List<int> tilawaKeys(int ayah, int word) {
     if (ayah == _ilYaseen && word >= 2) {
       return word == 2
           ? [WordFollower.wordKey(ayah, 2), WordFollower.wordKey(ayah, 3)]

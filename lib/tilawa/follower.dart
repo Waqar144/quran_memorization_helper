@@ -292,6 +292,10 @@ class WordFollower {
   /// Last alignment cost per observed phoneme, for debugging.
   double lastCost = 0;
 
+  /// Word keys (via [wordKey]) whose display state changed on the most recent
+  /// [push] call (previous/new current word, newly revealed words, or newly hinted word).
+  final List<int> lastChangedKeys = [];
+
   static int wordKey(int ayah, int word) => ayah * 1000 + word;
 
   static const int _tail = 28;
@@ -341,8 +345,9 @@ class WordFollower {
   }
 
   /// Adds decoded phonemes (token ids, without word boundaries or `foreign`). Returns whether anything shown
-  /// changed: the position, the revealed words or a hint.
+  /// changed: the current word, the revealed words, or a hint.
   bool push(List<int> phonemes) {
+    lastChangedKeys.clear();
     if (phonemes.isEmpty) return false;
     _obs.addAll(phonemes);
     final hStart = math.max(0, _obs.length - _tail);
@@ -377,6 +382,7 @@ class WordFollower {
         final k = wordKey(next.ayah, next.word);
         hinted.add(k);
         revealed.add(k);
+        lastChangedKeys.add(k);
         return true;
       }
     }
@@ -384,21 +390,37 @@ class WordFollower {
   }
 
   /// Moves to `end`, revealing the words matched in `[from, end)`.
+  ///
+  /// Returns `true` only when the visible word position or revealed set changed
+  /// (intra-word phoneme movement does not trigger UI rebuilds).
   bool _moveTo(int end, {required int from}) {
-    final moved = end != _pos;
-    if (moved) {
+    final phonemeMoved = end != _pos;
+    if (phonemeMoved) {
       _sinceMove = 0;
       _hintGiven = false;
     }
     _pos = end;
-    current = ref.posAt(end - 1);
-    int before = revealed.length;
-    for (int i = math.max(0, from); i < end; i++) {
-      if (ref.isBasmala[i] == 0) {
-        revealed.add(wordKey(ref.ayahOf[i], ref.wordOf[i]));
+    final prevCurrent = current;
+    final nextCurrent = ref.posAt(end - 1);
+    current = nextCurrent;
+    final wordChanged = nextCurrent != prevCurrent;
+    if (wordChanged) {
+      if (prevCurrent != null && !prevCurrent.basmala) {
+        lastChangedKeys.add(wordKey(prevCurrent.ayah, prevCurrent.word));
+      }
+      if (!nextCurrent.basmala) {
+        lastChangedKeys.add(wordKey(nextCurrent.ayah, nextCurrent.word));
       }
     }
-    return moved || revealed.length != before;
+    for (int i = math.max(0, from); i < end; i++) {
+      if (ref.isBasmala[i] == 0) {
+        final k = wordKey(ref.ayahOf[i], ref.wordOf[i]);
+        if (revealed.add(k)) {
+          lastChangedKeys.add(k);
+        }
+      }
+    }
+    return lastChangedKeys.isNotEmpty;
   }
 
   /// The first (non-basmala) word after the current one.

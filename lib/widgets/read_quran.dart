@@ -19,6 +19,7 @@ import 'package:quran_memorization_helper/quran_data/sixteen_line_indopak_layout
 import 'package:quran_memorization_helper/quran_data/fifteen_line_uthmani_layout.dart';
 import 'package:quran_memorization_helper/quran_data/fifteen_line_indopak_layout.dart';
 import 'package:quran_memorization_helper/quran_data/thirteen_line_indopak_layout.dart';
+import 'package:quran_memorization_helper/tilawa/follower.dart';
 import 'package:quran_memorization_helper/tilawa/recitation.dart';
 import 'package:quran_memorization_helper/quran_data/page_layout_types.dart'
     as layout;
@@ -931,6 +932,12 @@ class PageWidget extends StatefulWidget {
 
 class _PageWidgetState extends State<PageWidget> {
   StreamSubscription<int>? _subscription;
+  // Page-scoped recitation subscription used ONLY in reflow mode so off-screen
+  // cached pages never rebuild; fixed-layout lines subscribe individually via
+  // [_RecitationQuranLine] so PageWidget does zero work on word ticks.
+  RecitationRangeSubscription? _reflowRecitationSub;
+  int _reflowMinKey = -1;
+  int _reflowMaxKey = -1;
   // Recognizers attached to the text spans of the last reflow-mode build;
   // fixed-layout lines each own a single persistent recognizer in RenderQuranLine.
   final List<GestureRecognizer> _recognizers = [];
@@ -939,11 +946,57 @@ class _PageWidgetState extends State<PageWidget> {
   void initState() {
     super.initState();
     _subscription = widget.repaintStream.listen(_triggerRepaint);
-    Recitation.instance.addListener(_onRecitationChanged);
+    _syncReflowRecitationSub();
+  }
+
+  @override
+  void didUpdateWidget(covariant PageWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncReflowRecitationSub();
+  }
+
+  void _syncReflowRecitationSub() {
+    if (!Settings.instance.reflowMode) {
+      if (_reflowRecitationSub != null) {
+        Recitation.instance.removeRangeListener(_reflowRecitationSub!);
+        _reflowRecitationSub = null;
+        _reflowMinKey = -1;
+        _reflowMaxKey = -1;
+      }
+      return;
+    }
+
+    int? minKey;
+    int? maxKey;
+    for (final line in widget._pageLines) {
+      for (final a in line.lineAyahs) {
+        if (a.ayahIndex < 0) continue;
+        final lo = WordFollower.wordKey(a.ayahIndex, a.wordStartInAyahIdx);
+        final hi = WordFollower.wordKey(a.ayahIndex, 999);
+        minKey = minKey == null ? lo : min(minKey, lo);
+        maxKey = maxKey == null ? hi : max(maxKey, hi);
+      }
+    }
+    if (minKey == null || maxKey == null) return;
+    if (_reflowRecitationSub != null &&
+        _reflowMinKey == minKey &&
+        _reflowMaxKey == maxKey) {
+      return;
+    }
+    if (_reflowRecitationSub != null) {
+      Recitation.instance.removeRangeListener(_reflowRecitationSub!);
+    }
+    _reflowMinKey = minKey;
+    _reflowMaxKey = maxKey;
+    _reflowRecitationSub = Recitation.instance.addRangeListener(
+      minKey,
+      maxKey,
+      _onRecitationChanged,
+    );
   }
 
   void _onRecitationChanged() {
-    setState(() {});
+    if (mounted) setState(() {});
   }
 
   void _triggerRepaint(v) {
@@ -954,7 +1007,10 @@ class _PageWidgetState extends State<PageWidget> {
   void dispose() {
     _disposeRecognizers();
     _subscription?.cancel();
-    Recitation.instance.removeListener(_onRecitationChanged);
+    if (_reflowRecitationSub != null) {
+      Recitation.instance.removeRangeListener(_reflowRecitationSub!);
+      _reflowRecitationSub = null;
+    }
     super.dispose();
   }
 
@@ -1576,8 +1632,8 @@ class _PageWidgetState extends State<PageWidget> {
             right: innerPadding,
           ),
           decoration: leftRightBorder,
-          child: QuranLine(
-            words: built.words,
+          child: _RecitationQuranLine(
+            baseWords: built.words,
             baseStyle: defaultTextStyle,
             lineHeight: rowHeight,
             centered: built.centered,
@@ -1598,6 +1654,7 @@ class _PageWidgetState extends State<PageWidget> {
   Widget build(BuildContext context) {
     // The spans from the previous build are being replaced
     _disposeRecognizers();
+    _syncReflowRecitationSub();
 
     final mushaf = Settings.instance.mushaf;
     final numPageLines = switch (mushaf) {
@@ -1660,6 +1717,160 @@ class _PageWidgetState extends State<PageWidget> {
                   ),
         );
       },
+    );
+  }
+}
+
+/// Wraps a single fixed-layout [QuranLine] and subscribes ONLY to recitation
+/// updates touching this line's `(ayah, word)` range.
+///
+/// Advancing one word during recitation rebuilds only the 1–2 affected lines
+/// (zero [PageWidget] rebuilds, zero off-screen page work, zero relayouts).
+class _RecitationQuranLine extends StatefulWidget {
+  final List<QuranLineWord> baseWords;
+  final TextStyle baseStyle;
+  final double lineHeight;
+  final bool centered;
+  final bool allowScaleUp;
+  final double? maxScale;
+  final void Function(int ayahIndex, int wordIndex, bool longPress)?
+  onWordTapped;
+  final void Function(int ayahIndex)? onRukuTapped;
+
+  const _RecitationQuranLine({
+    required this.baseWords,
+    required this.baseStyle,
+    required this.lineHeight,
+    required this.centered,
+    required this.allowScaleUp,
+    this.maxScale,
+    this.onWordTapped,
+    this.onRukuTapped,
+  });
+
+  @override
+  State<_RecitationQuranLine> createState() => _RecitationQuranLineState();
+}
+
+class _RecitationQuranLineState extends State<_RecitationQuranLine> {
+  RecitationRangeSubscription? _sub;
+  int _minKey = -1;
+  int _maxKey = -1;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncSubscription();
+  }
+
+  @override
+  void didUpdateWidget(covariant _RecitationQuranLine oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncSubscription();
+  }
+
+  @override
+  void dispose() {
+    if (_sub != null) {
+      Recitation.instance.removeRangeListener(_sub!);
+      _sub = null;
+    }
+    super.dispose();
+  }
+
+  void _syncSubscription() {
+    int? lo;
+    int? hi;
+    for (final w in widget.baseWords) {
+      if (w.kind != QuranWordKind.word) continue;
+      for (final k in Recitation.tilawaKeys(w.ayahIndex, w.wordIndex)) {
+        lo = lo == null ? k : min(lo, k);
+        hi = hi == null ? k : max(hi, k);
+      }
+    }
+    if (lo == null || hi == null) {
+      if (_sub != null) {
+        Recitation.instance.removeRangeListener(_sub!);
+        _sub = null;
+        _minKey = -1;
+        _maxKey = -1;
+      }
+      return;
+    }
+    if (_sub != null && _minKey == lo && _maxKey == hi) return;
+    if (_sub != null) {
+      Recitation.instance.removeRangeListener(_sub!);
+    }
+    _minKey = lo;
+    _maxKey = hi;
+    _sub = Recitation.instance.addRangeListener(lo, hi, _onRecitationChanged);
+  }
+
+  void _onRecitationChanged() {
+    if (mounted) setState(() {});
+  }
+
+  List<QuranLineWord> _effectiveWords(BuildContext context) {
+    final rec = Recitation.instance;
+    if (!rec.active) return widget.baseWords;
+
+    final theme = Theme.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final currentBg = theme.colorScheme.primaryContainer;
+    final currentFg = theme.colorScheme.onPrimaryContainer;
+    final hintBg = dark ? Colors.red.withAlpha(80) : Colors.red.shade100;
+
+    return List<QuranLineWord>.generate(widget.baseWords.length, (i) {
+      final w = widget.baseWords[i];
+      if (w.kind != QuranWordKind.word) return w;
+      final d = rec.wordDisplay(w.ayahIndex, w.wordIndex);
+      return switch (d) {
+        WordDisplay.normal => w,
+        WordDisplay.current => QuranLineWord(
+          text: w.text,
+          ayahIndex: w.ayahIndex,
+          wordIndex: w.wordIndex,
+          kind: w.kind,
+          textColor: currentFg,
+          backgroundColor: currentBg,
+          spaceBefore: w.spaceBefore,
+          spaceAfter: w.spaceAfter,
+        ),
+        WordDisplay.hinted => QuranLineWord(
+          text: w.text,
+          ayahIndex: w.ayahIndex,
+          wordIndex: w.wordIndex,
+          kind: w.kind,
+          textColor: Colors.red,
+          backgroundColor: hintBg,
+          spaceBefore: w.spaceBefore,
+          spaceAfter: w.spaceAfter,
+        ),
+        WordDisplay.hidden => QuranLineWord(
+          text: w.text,
+          ayahIndex: w.ayahIndex,
+          wordIndex: w.wordIndex,
+          kind: w.kind,
+          textColor: Colors.transparent,
+          backgroundColor: null,
+          spaceBefore: w.spaceBefore,
+          spaceAfter: w.spaceAfter,
+        ),
+      };
+    }, growable: false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return QuranLine(
+      words: _effectiveWords(context),
+      baseStyle: widget.baseStyle,
+      lineHeight: widget.lineHeight,
+      centered: widget.centered,
+      allowScaleUp: widget.allowScaleUp,
+      maxScale: widget.maxScale,
+      onWordTapped: widget.onWordTapped,
+      onRukuTapped: widget.onRukuTapped,
     );
   }
 }

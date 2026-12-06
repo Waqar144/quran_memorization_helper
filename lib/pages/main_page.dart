@@ -53,7 +53,10 @@ class MainPageState extends State<MainPage>
     QuranText.instance.loadData(_currentFontStyle);
 
     Settings.instance.addListener(_onSettingsChanged);
-    Recitation.instance.addListener(_onRecitationChanged);
+    Recitation.instance.currentWordListenable.addListener(
+      _onRecitationWordChanged,
+    );
+    Recitation.instance.errorListenable.addListener(_onRecitationError);
 
     WidgetsBinding.instance.addObserver(this);
     super.initState();
@@ -64,7 +67,10 @@ class MainPageState extends State<MainPage>
     _paraModel.dispose();
     WidgetsBinding.instance.removeObserver(this);
     Settings.instance.removeListener(_onSettingsChanged);
-    Recitation.instance.removeListener(_onRecitationChanged);
+    Recitation.instance.currentWordListenable.removeListener(
+      _onRecitationWordChanged,
+    );
+    Recitation.instance.errorListenable.removeListener(_onRecitationError);
     Recitation.instance.stop();
     _scrollController.dispose();
     _drawerTabController.dispose();
@@ -81,19 +87,23 @@ class MainPageState extends State<MainPage>
     }
   }
 
-  /// Shows why recitation stopped, and turns the page as the reciter moves on to the next one.
-  void _onRecitationChanged() {
-    final rec = Recitation.instance;
-    final err = rec.error;
+  /// Shows why recitation stopped, if it reported an error.
+  void _onRecitationError() {
+    final err = Recitation.instance.error;
     if (err != null && err != _shownRecitationError && mounted) {
       _shownRecitationError = err;
       showSnackBarMessage(context, error: true, "Recitation stopped: $err");
     }
+  }
+
+  /// Turns the page as the reciter moves on to a new page.
+  void _onRecitationWordChanged() {
+    final rec = Recitation.instance;
     if (!rec.active) {
       _lastRecitedPos = null;
       return;
     }
-    final pos = rec.position;
+    final pos = rec.currentWordListenable.value;
     if (pos == null || pos == _lastRecitedPos) return;
     _lastRecitedPos = pos;
     final page = pageForWord(pos.ayah, pos.basmala ? 0 : pos.word);
@@ -158,12 +168,12 @@ class MainPageState extends State<MainPage>
       context: context,
       barrierDismissible: false,
       builder:
-          (ctx) => ListenableBuilder(
-            listenable: rec,
+          (ctx) => ValueListenableBuilder<double?>(
+            valueListenable: rec.downloadProgressListenable,
             builder:
-                (ctx, _) => AlertDialog(
+                (ctx, progress, _) => AlertDialog(
                   title: const Text("Downloading…"),
-                  content: LinearProgressIndicator(value: rec.downloadProgress),
+                  content: LinearProgressIndicator(value: progress),
                 ),
           ),
     );
@@ -483,15 +493,17 @@ class MainPageState extends State<MainPage>
   }
 
   Widget _recitationButton() {
-    return ListenableBuilder(
-      listenable: Recitation.instance,
-      builder: (context, _) {
-        final rec = Recitation.instance;
+    return ValueListenableBuilder<RecitationStatus>(
+      valueListenable: Recitation.instance.statusListenable,
+      builder: (context, status, _) {
+        final active =
+            status == RecitationStatus.searching ||
+            status == RecitationStatus.following;
         final busy =
-            rec.status == RecitationStatus.loading ||
-            rec.status == RecitationStatus.downloading;
+            status == RecitationStatus.loading ||
+            status == RecitationStatus.downloading;
         return IconButton(
-          tooltip: switch (rec.status) {
+          tooltip: switch (status) {
             RecitationStatus.searching => "Listening… (tap to stop)",
             RecitationStatus.following => "Following (tap to stop)",
             _ => "Recite",
@@ -504,8 +516,8 @@ class MainPageState extends State<MainPage>
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                   : Icon(
-                    rec.active ? Icons.mic : Icons.mic_none,
-                    color: switch (rec.status) {
+                    active ? Icons.mic : Icons.mic_none,
+                    color: switch (status) {
                       RecitationStatus.searching => Colors.amber,
                       RecitationStatus.following => Colors.red,
                       _ => null,
@@ -518,7 +530,10 @@ class MainPageState extends State<MainPage>
 
   Widget _hideWordsButton() {
     return ListenableBuilder(
-      listenable: Recitation.instance,
+      listenable: Listenable.merge([
+        Recitation.instance.statusListenable,
+        Recitation.instance.hideWordsListenable,
+      ]),
       builder: (context, _) {
         final rec = Recitation.instance;
         if (!rec.active) return const SizedBox.shrink();
