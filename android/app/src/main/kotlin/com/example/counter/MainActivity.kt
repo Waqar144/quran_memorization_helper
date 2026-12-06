@@ -30,10 +30,11 @@ class MainActivity : FlutterActivity() {
 
   override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
     super.configureFlutterEngine(flutterEngine)
-    MethodChannel(
+    val audioChannel = MethodChannel(
       flutterEngine.dartExecutor.binaryMessenger,
       AUDIO_CHANNEL_NAME
-    ).setMethodCallHandler { call, callResult ->
+    )
+    audioChannel.setMethodCallHandler { call, callResult ->
       when (call.method) {
         "hasPermission" -> {
           val granted = ContextCompat.checkSelfPermission(
@@ -61,7 +62,11 @@ class MainActivity : FlutterActivity() {
         "startCapture" -> {
           try {
             val handle = (call.argument<Number>("engineHandle") ?: 0L).toLong()
-            audioCapture.start(handle)
+            audioCapture.start(this, handle) { reason ->
+              runOnUiThread {
+                audioChannel.invokeMethod("onInterrupted", reason)
+              }
+            }
             callResult.success(null)
           } catch (e: Throwable) {
             callResult.error("AUDIO_START_ERROR", e.message ?: "$e", null)

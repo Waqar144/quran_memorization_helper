@@ -177,12 +177,18 @@ class Recitation extends ChangeNotifier {
     }
   }
 
-  Future<void> _begin(int hintAyah, {bool vadEnabled = true}) async {
+  Future<void> _begin(
+    int hintAyah, {
+    int? hintEndAyah,
+    bool vadEnabled = true,
+  }) async {
     await _ensureLoaded();
     _follower = WordFollower(
       _reference!,
       _manifest!.tokens,
       hintAyah: hintAyah,
+      hintEndAyah: hintEndAyah,
+      enableMistakeDetection: Settings.instance.enableMistakeDetection,
     );
     _lockStartKey = null;
     _currentWordNotifier.value = null;
@@ -193,7 +199,7 @@ class Recitation extends ChangeNotifier {
   }
 
   /// Starts listening to the microphone. Throws if there's no permission or the model can't load.
-  Future<void> startMic({required int hintAyah}) async {
+  Future<void> startMic({required int hintAyah, int? hintEndAyah}) async {
     if (active) return;
     if (Platform.isAndroid) {
       var granted = await NativeAudioCapture.hasPermission();
@@ -206,9 +212,17 @@ class Recitation extends ChangeNotifier {
     } else {
       throw 'Microphone capture is only supported on Android';
     }
-    await _begin(hintAyah, vadEnabled: true);
+    await _begin(hintAyah, hintEndAyah: hintEndAyah, vadEnabled: true);
     try {
-      await NativeAudioCapture.start(engineHandle: _engine!.handleAddress);
+      await NativeAudioCapture.start(
+        engineHandle: _engine!.handleAddress,
+        onInterrupted: (_) {
+          // Android already stopped AudioRecord when audio focus was lost;
+          // mirror that cleanly into the Dart engine + UI state.
+          _micActive = false;
+          stop();
+        },
+      );
       _micActive = true;
     } catch (e) {
       await stop();
@@ -220,10 +234,11 @@ class Recitation extends ChangeNotifier {
   Future<void> startSamples(
     Float32List samples, {
     required int hintAyah,
+    int? hintEndAyah,
     bool vadEnabled = false,
   }) async {
     if (active) return;
-    await _begin(hintAyah, vadEnabled: vadEnabled);
+    await _begin(hintAyah, hintEndAyah: hintEndAyah, vadEnabled: vadEnabled);
     int off = 0;
     _samplesTimer = Timer.periodic(const Duration(milliseconds: 40), (t) {
       if (!active || _engine == null) {
@@ -264,6 +279,13 @@ class Recitation extends ChangeNotifier {
       _lockStartKey = WordFollower.wordKey(p.ayah, p.basmala ? 0 : p.word);
       _statusNotifier.value = RecitationStatus.following;
       _currentWordNotifier.value = p;
+      _notifyAllRangeListeners();
+      notifyListeners();
+    } else if (!f.locked && status == RecitationStatus.following) {
+      // Fresh lock stalled immediately and auto-unlocked back to searching.
+      _lockStartKey = null;
+      _currentWordNotifier.value = null;
+      _statusNotifier.value = RecitationStatus.searching;
       _notifyAllRangeListeners();
       notifyListeners();
     } else if (changed) {
@@ -309,6 +331,33 @@ class Recitation extends ChangeNotifier {
     }
 
     _applyFollowerIds(ids);
+  }
+
+  /// Manually reveals the next unrevealed word as a hint (shown in red) and
+  /// notifies only the line containing it. Returns the hinted [WordPos] (in
+  /// Tilawa word numbering), or null if not currently following.
+  WordPos? revealNextHint() {
+    final f = _follower;
+    if (!active || f == null || !f.locked) return null;
+    final pos = f.revealNextHint();
+    if (pos == null) return null;
+    // 37:130: Tilawa splits إِلْ يَاسِينَ into two words (indices 2 and 3); mark
+    // both keys so a second Hint tap advances to the following Mushaf word.
+    if (pos.ayah == _ilYaseen && pos.word == 2) {
+      final k3 = WordFollower.wordKey(pos.ayah, 3);
+      f.hinted.add(k3);
+      f.revealed.add(k3);
+      f.lastChangedKeys.add(k3);
+    }
+    _notifyRangeListenersForKeys(f.lastChangedKeys);
+    notifyListeners();
+    return pos;
+  }
+
+  /// Converts a Tilawa word index into the app's Mushaf word index.
+  static int appWordIndex(int ayah, int tilawaWord) {
+    if (ayah == _ilYaseen && tilawaWord >= 3) return tilawaWord - 1;
+    return tilawaWord;
   }
 
   /// How the reader should show word `word` (the app's word index) of absolute ayah `ayah`.
@@ -387,9 +436,12 @@ TextStyle? recitationWordStyle(WordDisplay d, ThemeData theme) {
       backgroundColor: theme.colorScheme.primaryContainer,
       color: theme.colorScheme.onPrimaryContainer,
     ),
+    // Session hints/mistakes use amber/orange so they remain visually distinct
+    // from saved red mistakes in ParaAyatModel.
     WordDisplay.hinted => TextStyle(
-      color: Colors.red,
-      backgroundColor: dark ? Colors.red.withAlpha(80) : Colors.red.shade100,
+      color: dark ? Colors.amber.shade300 : Colors.orange.shade900,
+      backgroundColor:
+          dark ? Colors.orange.withAlpha(80) : Colors.orange.shade100,
     ),
     // Transparent keeps the word's width, so lines don't reflow as words appear.
     WordDisplay.hidden => const TextStyle(

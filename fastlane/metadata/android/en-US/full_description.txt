@@ -10,3 +10,4 @@ You can use this app to:
 - Take quiz
 - See list of mutashabihat (similar ayats) for each para/juz while reading
 - Bookmark a page
+- Follow your recitation in real time (with optional hidden-words revision mode), powered by an on-device offline speech model — microphone audio is processed locally and never leaves your device

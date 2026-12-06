@@ -24,6 +24,9 @@ class WordPos {
       other.basmala == basmala;
   @override
   int get hashCode => Object.hash(ayah, word, basmala);
+
+  @override
+  String toString() => 'WordPos(ayah: $ayah, word: $word, basmala: $basmala)';
 }
 
 const int _gram = 5;
@@ -266,8 +269,12 @@ class Reference {
 class WordFollower {
   final Reference ref;
 
-  /// Absolute ayah of the page being read; ties in the search go to the candidate closest to it.
+  /// Absolute ayah range `[hintAyah, hintEndAyah]` of the page being read.
+  /// Initial search strongly prioritizes this window before considering a
+  /// global jump elsewhere in the Quran.
   final int hintAyah;
+  final int hintEndAyah;
+  final bool enableMistakeDetection;
 
   /// Observed phonemes so far, as token ids (word boundaries and `foreign` dropped).
   final List<int> _obs = [];
@@ -289,6 +296,16 @@ class WordFollower {
   int _sinceMove = 0;
   bool _hintGiven = false;
 
+  /// Distinct word advances observed since locking; if a fresh lock stalls
+  /// immediately before reaching [_minConfirmedWords], it auto-unlocks.
+  int _postLockWordMoves = 0;
+
+  /// Pending candidate waiting for forward confirmation before locking.
+  int? _pendingEnd;
+  int _pendingObsLen = 0;
+  int _pendingConfirmations = 0;
+  bool _pendingIsLocal = false;
+
   /// Last alignment cost per observed phoneme, for debugging.
   double lastCost = 0;
 
@@ -299,6 +316,7 @@ class WordFollower {
   static int wordKey(int ayah, int word) => ayah * 1000 + word;
 
   static const int _tail = 28;
+  static const int _searchTail = 40;
   static const double _accept = 0.45;
 
   // Jumps (back up to 2 ayahs, forward over 1 ayah) are recognised from the most recent phonemes only.
@@ -308,12 +326,25 @@ class WordFollower {
   // A wrong recitation: this many phonemes heard without moving reveals the next word.
   static const int _stuckAfter = 10;
 
-  // Search: how much to hear before locking, how good the match must be, and how close to the best a candidate must
-  // be to count as a tie (per phoneme).
-  static const int _minSearch = 12;
-  static const double _lockCost = 0.35;
-  static const double _tie = 0.08;
-  static const int _maxCandidates = 30;
+  // Auto-unlock if a fresh lock stalls before seeing this many clean word advances.
+  static const int _minConfirmedWords = 3;
+  static const double _confirmMoveCost = 0.22;
+  static const int _freshLockStuckAfter = 14;
+
+  // Initial search parameters:
+  // - Current-page window is always aligned directly and requires fewer
+  //   phonemes than jumping off-page.
+  // - Off-page jumps require more phonemes, tighter cost, clear separation from
+  //   competing matches, and 2 forward confirmations.
+  static const int _minLocalSearch = 16;
+  static const int _minGlobalSearch = 22;
+  static const double _localLockCost = 0.28;
+  static const double _globalLockCost = 0.25;
+  static const double _minMargin = 0.08;
+  static const double _localAdvantageMargin = 0.10;
+  static const int _confirmStepPhonemes = 3;
+  static const int _clusterRadius = 24;
+  static const int _maxCandidates = 40;
 
   // Flat typed lookup tables (zero Set/Map hash lookups in _align inner loop).
   final Uint8List _isShortVowel = Uint8List(_base);
@@ -323,7 +354,15 @@ class WordFollower {
   Float64List _prevRow = Float64List(512);
   Float64List _curRow = Float64List(512);
 
-  WordFollower(this.ref, List<String> tokens, {required this.hintAyah}) {
+  WordFollower(
+    this.ref,
+    List<String> tokens, {
+    required this.hintAyah,
+    int? hintEndAyah,
+    this.enableMistakeDetection = false,
+  }) : hintEndAyah =
+           (hintEndAyah ?? math.min(ref.ayahStart.length - 2, hintAyah + 14))
+               .clamp(hintAyah, ref.ayahStart.length - 2) {
     for (final v in const ['a', 'i', 'u']) {
       final idx = tokens.indexOf(v);
       if (idx >= 0 && idx + 1 < _base) {
@@ -350,32 +389,48 @@ class WordFollower {
     lastChangedKeys.clear();
     if (phonemes.isEmpty) return false;
     _obs.addAll(phonemes);
-    final hStart = math.max(0, _obs.length - _tail);
-    final hLen = _obs.length - hStart;
     if (!_locked) {
-      if (hLen >= _minSearch) _search(_obs, hStart, hLen);
+      final hStart = math.max(0, _obs.length - _searchTail);
+      final hLen = _obs.length - hStart;
+      if (hLen >= _minLocalSearch) _search(_obs, hStart, hLen);
       return _locked;
     }
 
+    final hStart = math.max(0, _obs.length - _tail);
+    final hLen = _obs.length - hStart;
     final ayah = ref.ayahOf[_pos - 1];
     final lo = ref.ayahStart[math.max(0, ayah - 2)];
     final hi = ref.ayahStart[math.min(ref.ayahStart.length - 1, ayah + 3)];
 
-    final (end, cost) = _align(_obs, hStart, hLen, lo, hi, _pos);
+    final (end, cost, _) = _alignWithRunnerUp(_obs, hStart, hLen, lo, hi, _pos);
     lastCost = cost / hLen;
-    if (end > 0 && lastCost <= _accept) {
+    if (end > 0 && end != _pos && lastCost <= _accept) {
       return _moveTo(end, from: _pos);
     }
-    // Maybe a jump: only the latest phonemes belong to the new place.
+    // Maybe a jump (backtrack to repeat words/ayah or catch up): only the latest phonemes.
     final jStart = math.max(hStart, _obs.length - _jumpTail);
     final jLen = _obs.length - jStart;
-    final (jEnd, jCost) = _align(_obs, jStart, jLen, lo, hi, _pos);
-    if (jEnd > 0 && jCost / jLen <= _jumpAccept) {
+    final (jEnd, jCost, _) = _alignWithRunnerUp(
+      _obs,
+      jStart,
+      jLen,
+      lo,
+      hi,
+      _pos,
+    );
+    if (jEnd > 0 && jEnd != _pos && jCost / jLen <= _jumpAccept) {
       return _moveTo(jEnd, from: math.max(lo, jEnd - jLen));
     }
 
     _sinceMove += phonemes.length;
-    if (_sinceMove >= _stuckAfter && !_hintGiven) {
+    // Safeguard: if a brand-new lock immediately stalls without advancing,
+    // assume the initial lock was wrong and return to searching.
+    if (_postLockWordMoves < _minConfirmedWords &&
+        _sinceMove >= _freshLockStuckAfter) {
+      _unlock();
+      return true;
+    }
+    if (enableMistakeDetection && _sinceMove >= _stuckAfter && !_hintGiven) {
       _hintGiven = true;
       final next = _nextWord();
       if (next != null) {
@@ -389,11 +444,35 @@ class WordFollower {
     return false;
   }
 
+  void _unlock() {
+    _locked = false;
+    _pos = 0;
+    current = null;
+    revealed.clear();
+    hinted.clear();
+    _sinceMove = 0;
+    _hintGiven = false;
+    _postLockWordMoves = 0;
+    _clearPending();
+    // Retain only the freshest phonemes so the stale wrong prefix doesn't
+    // bias the new search.
+    if (_obs.length > _minLocalSearch) {
+      _obs.removeRange(0, _obs.length - _minLocalSearch);
+    }
+  }
+
+  void _clearPending() {
+    _pendingEnd = null;
+    _pendingObsLen = 0;
+    _pendingConfirmations = 0;
+    _pendingIsLocal = false;
+  }
+
   /// Moves to `end`, revealing the words matched in `[from, end)`.
   ///
   /// Returns `true` only when the visible word position or revealed set changed
   /// (intra-word phoneme movement does not trigger UI rebuilds).
-  bool _moveTo(int end, {required int from}) {
+  bool _moveTo(int end, {required int from, bool isInitialLock = false}) {
     final phonemeMoved = end != _pos;
     if (phonemeMoved) {
       _sinceMove = 0;
@@ -405,6 +484,12 @@ class WordFollower {
     current = nextCurrent;
     final wordChanged = nextCurrent != prevCurrent;
     if (wordChanged) {
+      if (!isInitialLock &&
+          prevCurrent != null &&
+          !nextCurrent.basmala &&
+          lastCost <= _confirmMoveCost) {
+        _postLockWordMoves++;
+      }
       if (prevCurrent != null && !prevCurrent.basmala) {
         lastChangedKeys.add(wordKey(prevCurrent.ayah, prevCurrent.word));
       }
@@ -423,6 +508,28 @@ class WordFollower {
     return lastChangedKeys.isNotEmpty;
   }
 
+  /// Manually reveals and hints the next unrevealed non-basmala word after
+  /// [current] (for an explicit user Hint button tap). Calling repeatedly while
+  /// stuck reveals successive words. Returns the hinted [WordPos], or null if
+  /// not locked or at the end of the Quran.
+  WordPos? revealNextHint() {
+    lastChangedKeys.clear();
+    if (!_locked) return null;
+    final cur = current;
+    for (int i = _pos; i < ref.length; i++) {
+      if (ref.isBasmala[i] == 1) continue;
+      final p = ref.posAt(i);
+      if (cur != null && p == cur) continue;
+      final k = wordKey(p.ayah, p.word);
+      if (hinted.contains(k) || revealed.contains(k)) continue;
+      hinted.add(k);
+      revealed.add(k);
+      lastChangedKeys.add(k);
+      return p;
+    }
+    return null;
+  }
+
   /// The first (non-basmala) word after the current one.
   WordPos? _nextWord() {
     final cur = current;
@@ -435,8 +542,52 @@ class WordFollower {
   }
 
   void _search(List<int> obs, int hStart, int hLen) {
-    // Vote for alignment diagonals (reference start - observed offset), in buckets of 16 to absorb insertions and
-    // deletions.
+    // 1. Always evaluate the current visible page window directly so a noisy
+    // onset phoneme can never cause the current page to be dropped by n-gram
+    // vote pruning.
+    final localAyahLo = math.max(0, hintAyah);
+    final localAyahHi = math.min(ref.ayahStart.length - 1, hintEndAyah + 2);
+    final localLo = ref.ayahStart[localAyahLo];
+    final localHi = ref.ayahStart[localAyahHi];
+
+    int localEnd = -1;
+    double localCost = double.infinity;
+    double localRunnerUpCost = double.infinity;
+    if (localHi > localLo) {
+      final (end, cost, runnerUp) = _alignWithRunnerUp(
+        obs,
+        hStart,
+        hLen,
+        localLo,
+        localHi,
+        localLo + hLen,
+      );
+      if (end > 0) {
+        localEnd = end;
+        localCost = cost / hLen;
+        localRunnerUpCost = runnerUp / hLen;
+      }
+    }
+    lastCost = localCost;
+
+    // A clean, non-basmala, locally unambiguous match on the current page wins
+    // immediately after 1 forward confirmation step.
+    if (localEnd > 0 &&
+        localCost <= _localLockCost &&
+        ref.isBasmala[localEnd - 1] == 0) {
+      final locallyUnique = (localRunnerUpCost - localCost) >= _minMargin;
+      if (locallyUnique || hLen >= _searchTail) {
+        _considerCandidate(localEnd, hLen, isLocal: true);
+        return;
+      }
+    }
+
+    // 2. Global search across the entire Quran (only once we have enough
+    // phonemes to avoid accidental short-phrase collisions).
+    if (hLen < _minGlobalSearch) return;
+
+    // Vote for alignment diagonals (reference start - observed offset), in
+    // buckets of 16 to absorb insertions and deletions.
     final votes = <int, int>{};
     final keys = ref._keys;
     final starts = ref._starts;
@@ -459,33 +610,119 @@ class WordFollower {
         votes.entries.where((e) => e.value >= 2).toList()
           ..sort((x, y) => y.value - x.value);
 
-    final found = <(int end, double cost)>[];
+    // Align top candidate buckets and cluster matches within `_clusterRadius`
+    // so adjacent buckets hitting the exact same ayah don't look like a tie.
+    final clusters = <(int end, double cost)>[];
     for (final b in buckets.take(_maxCandidates)) {
       final start = b.key << 4;
       final lo = math.max(0, start - 16);
       final hi = math.min(ref.length, start + 16 + hLen + 16);
       if (hi <= lo) continue;
-      final (end, cost) = _align(obs, hStart, hLen, lo, hi, start + hLen);
-      if (end > 0) found.add((end, cost / hLen));
+      final (end, rawCost, _) = _alignWithRunnerUp(
+        obs,
+        hStart,
+        hLen,
+        lo,
+        hi,
+        start + hLen,
+      );
+      if (end <= 0) continue;
+      final normCost = rawCost / hLen;
+      int merged = -1;
+      for (int i = 0; i < clusters.length; i++) {
+        if ((clusters[i].$1 - end).abs() <= _clusterRadius) {
+          merged = i;
+          break;
+        }
+      }
+      if (merged >= 0) {
+        if (normCost < clusters[merged].$2) {
+          clusters[merged] = (end, normCost);
+        }
+      } else {
+        clusters.add((end, normCost));
+      }
     }
-    if (found.isEmpty) return;
-    final best = found.map((f) => f.$2).reduce(math.min);
-    lastCost = best;
-    if (best > _lockCost) return;
+    if (clusters.isEmpty) return;
 
-    // Among (near-)equally good matches, the one closest to the page being read.
-    int distance(int end) => (ref.ayahOf[end - 1] - hintAyah).abs();
-    final chosen = found
-        .where((f) => f.$2 <= best + _tie)
-        .reduce((x, y) => distance(x.$1) <= distance(y.$1) ? x : y);
-    _locked = true;
-    _moveTo(chosen.$1, from: math.max(0, chosen.$1 - hLen));
+    clusters.sort((a, b) => a.$2.compareTo(b.$2));
+    final best = clusters[0];
+    final runnerUpCost =
+        clusters.length > 1 ? clusters[1].$2 : double.infinity;
+    lastCost = math.min(lastCost, best.$2);
+
+    if (best.$2 > _globalLockCost) return;
+    if (ref.isBasmala[best.$1 - 1] != 0) return;
+
+    // Don't jump away from the current page if the current page is still a
+    // plausible contender.
+    final bestIsOnPage = best.$1 > localLo && best.$1 <= localHi;
+    if (!bestIsOnPage && localCost <= best.$2 + _localAdvantageMargin) {
+      return;
+    }
+
+    // Require clear separation from any distinct competing match (e.g.
+    // mutashabihat or shared openings) unless we have a full search window.
+    final margin = runnerUpCost - best.$2;
+    if (margin < _minMargin) {
+      // If tied even at full search window, only allow tie-breaking if one of
+      // the tied candidates is on the current page.
+      if (hLen < _searchTail) return;
+      final tied = clusters.where((c) => c.$2 <= best.$2 + _minMargin).toList();
+      final onPageTied =
+          tied.where((c) => c.$1 > localLo && c.$1 <= localHi).toList();
+      if (onPageTied.isEmpty) return;
+      int distance(int end) => (ref.ayahOf[end - 1] - hintAyah).abs();
+      final chosen = onPageTied.reduce(
+        (x, y) => distance(x.$1) <= distance(y.$1) ? x : y,
+      );
+      _considerCandidate(chosen.$1, hLen, isLocal: true);
+      return;
+    }
+
+    _considerCandidate(best.$1, hLen, isLocal: bestIsOnPage);
   }
 
-  /// Semi-global alignment of `obs[hStart..hStart+hLen)` against a substring of `ref[lo..hi)`
-  /// that may start anywhere. Returns the end (exclusive) of the best match and its cost;
-  /// ties go to the end closest to `expect`.
-  (int, double) _align(
+  /// Requires forward confirmation before committing a lock:
+  /// - Local (current-page) candidates lock after 1 confirmation step (~3+ new
+  ///   phonemes of monotonic forward continuation).
+  /// - Off-page candidates require 2 confirmation steps (~6+ new phonemes) so
+  ///   we never jump across the Quran on a transient match.
+  void _considerCandidate(int end, int hLen, {required bool isLocal}) {
+    final prevEnd = _pendingEnd;
+    if (prevEnd != null && _pendingIsLocal == isLocal) {
+      final deltaObs = _obs.length - _pendingObsLen;
+      if (deltaObs < _confirmStepPhonemes) {
+        // Wait for enough new phonemes before checking continuation.
+        return;
+      }
+      final maxAdvance = deltaObs * 2 + 8;
+      if (end >= prevEnd && end <= prevEnd + maxAdvance) {
+        _pendingEnd = end;
+        _pendingObsLen = _obs.length;
+        _pendingConfirmations++;
+        final requiredConfirmations = isLocal ? 1 : 2;
+        if (_pendingConfirmations >= requiredConfirmations) {
+          _clearPending();
+          _locked = true;
+          _postLockWordMoves = 0;
+          _moveTo(end, from: math.max(0, end - hLen), isInitialLock: true);
+        }
+        return;
+      }
+    }
+    // Start tracking this new pending candidate.
+    _pendingEnd = end;
+    _pendingObsLen = _obs.length;
+    _pendingConfirmations = 0;
+    _pendingIsLocal = isLocal;
+  }
+
+  /// Semi-global alignment of `obs[hStart..hStart+hLen)` against a substring of
+  /// `ref[lo..hi)` that may start anywhere. Returns `(bestEnd, bestCost,
+  /// runnerUpCost)` where `runnerUpCost` is the lowest cost outside
+  /// `bestEnd ± _clusterRadius` (or `double.infinity` if none).
+  (int, double, double) _alignWithRunnerUp(
     List<int> obs,
     int hStart,
     int hLen,
@@ -557,6 +794,16 @@ class WordFollower {
         best = lo + j;
       }
     }
-    return (best, bestCost);
+
+    double runnerUpCost = double.infinity;
+    if (best > 0) {
+      for (int j = 1; j <= m; j++) {
+        if ((lo + j - best).abs() > _clusterRadius) {
+          final c = prev[j];
+          if (c < runnerUpCost) runnerUpCost = c;
+        }
+      }
+    }
+    return (best, bestCost, runnerUpCost);
   }
 }

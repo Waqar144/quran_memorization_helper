@@ -119,14 +119,12 @@ class MainPageState extends State<MainPage>
       return;
     }
     try {
-      await rec.startMic(
-        hintAyah:
-            firstAyahOfPage(
-              Settings.instance.currentReadingPage,
-              Settings.instance.mushaf,
-            ) ??
-            0,
+      final range = pageAyahRange(
+        Settings.instance.currentReadingPage,
+        Settings.instance.mushaf,
+        dualPage: Settings.instance.temporaryState.dualPage,
       );
+      await rec.startMic(hintAyah: range?.$1 ?? 0, hintEndAyah: range?.$2);
     } catch (e) {
       if (mounted) showSnackBarMessage(context, error: true, "Error: $e");
     }
@@ -456,12 +454,8 @@ class MainPageState extends State<MainPage>
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                   : Icon(
-                    active ? Icons.mic : Icons.mic_none,
-                    color: switch (status) {
-                      RecitationStatus.searching => Colors.amber,
-                      RecitationStatus.following => Colors.red,
-                      _ => null,
-                    },
+                    active ? Icons.stop : Icons.mic_none,
+                    color: active ? Colors.red : null,
                   ),
         );
       },
@@ -469,19 +463,13 @@ class MainPageState extends State<MainPage>
   }
 
   Widget _hideWordsButton() {
-    return ListenableBuilder(
-      listenable: Listenable.merge([
-        Recitation.instance.statusListenable,
-        Recitation.instance.hideWordsListenable,
-      ]),
-      builder: (context, _) {
-        final rec = Recitation.instance;
-        if (!rec.active) return const SizedBox.shrink();
+    return ValueListenableBuilder<bool>(
+      valueListenable: Recitation.instance.hideWordsListenable,
+      builder: (context, hideWords, _) {
         return IconButton(
-          tooltip:
-              rec.hideWords ? "Show all words" : "Hide words not recited yet",
-          onPressed: () => rec.hideWords = !rec.hideWords,
-          icon: Icon(rec.hideWords ? Icons.visibility_off : Icons.visibility),
+          tooltip: hideWords ? "Show all words" : "Hide words not recited yet",
+          onPressed: () => Recitation.instance.hideWords = !hideWords,
+          icon: Icon(hideWords ? Icons.visibility_off : Icons.visibility),
         );
       },
     );
@@ -490,7 +478,6 @@ class MainPageState extends State<MainPage>
   List<Widget> _appBarActions() {
     return [
       _recitationButton(),
-      _hideWordsButton(),
       IconButton(
         tooltip: "Index",
         icon: const Icon(Icons.toc),
@@ -561,11 +548,56 @@ class MainPageState extends State<MainPage>
     ];
   }
 
+  void _onHintPressed() {
+    final pos = Recitation.instance.revealNextHint();
+    if (pos == null) return;
+    final page = pageForWord(pos.ayah, pos.word);
+    final current = Settings.instance.currentReadingPage;
+    if (mapToDualModePage(page) != mapToDualModePage(current)) {
+      _goToPage(page, animate: true);
+    }
+  }
+
+  Widget _hintButton(RecitationStatus status) {
+    final canHint = status == RecitationStatus.following;
+    return IconButton(
+      tooltip: "Show next word",
+      onPressed: canHint ? _onHintPressed : null,
+      icon: const Icon(Icons.lightbulb_outline),
+    );
+  }
+
+  Widget _activeRecitationBar(RecitationStatus status) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        IconButton(
+          tooltip: "Stop reciting",
+          onPressed: _onMicPressed,
+          icon: const Icon(Icons.stop, color: Colors.red),
+        ),
+        _hideWordsButton(),
+        _hintButton(status),
+      ],
+    );
+  }
+
   BottomAppBar _bottomAppBar() {
     return BottomAppBar(
       padding: EdgeInsets.zero,
       height: kToolbarHeight,
-      child: AppBar(actions: _appBarActions()),
+      child: ValueListenableBuilder<RecitationStatus>(
+        valueListenable: Recitation.instance.statusListenable,
+        builder: (context, status, _) {
+          final active =
+              status == RecitationStatus.searching ||
+              status == RecitationStatus.following;
+          if (active) {
+            return _activeRecitationBar(status);
+          }
+          return AppBar(actions: _appBarActions());
+        },
+      ),
     );
   }
 
@@ -662,7 +694,29 @@ class MainPageState extends State<MainPage>
     return Container(
       width: kToolbarHeight,
       color: Theme.of(context).colorScheme.surface,
-      child: Column(children: [..._appBarActions().reversed]),
+      child: ValueListenableBuilder<RecitationStatus>(
+        valueListenable: Recitation.instance.statusListenable,
+        builder: (context, status, _) {
+          final active =
+              status == RecitationStatus.searching ||
+              status == RecitationStatus.following;
+          if (active) {
+            return Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                _hintButton(status),
+                _hideWordsButton(),
+                IconButton(
+                  tooltip: "Stop reciting",
+                  onPressed: _onMicPressed,
+                  icon: const Icon(Icons.stop, color: Colors.red),
+                ),
+              ],
+            );
+          }
+          return Column(children: [..._appBarActions().reversed]);
+        },
+      ),
     );
   }
 }

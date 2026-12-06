@@ -1,9 +1,16 @@
 package com.wqar.quran_mem_helper
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -12,6 +19,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Low-latency 16 kHz mono PCM16 AudioRecord capture feeding directly into the
  * C++ SPSC ring buffer via JNI DirectByteBuffer (zero GC allocations per chunk).
+ *
+ * Requests Android audio focus while recording and invokes [onInterrupted] if
+ * another app or incoming phone call takes audio focus away.
  */
 class AudioCapture {
   companion object {
@@ -31,15 +41,25 @@ class AudioCapture {
   ): Int
 
   private val running = AtomicBoolean(false)
+  private val mainHandler = Handler(Looper.getMainLooper())
   private var thread: Thread? = null
   private var recorder: AudioRecord? = null
+  private var audioManager: AudioManager? = null
+  private var focusRequest: AudioFocusRequest? = null
+  private var focusListener: AudioManager.OnAudioFocusChangeListener? = null
 
   @SuppressLint("MissingPermission")
-  fun start(engineHandle: Long) {
+  fun start(
+    context: Context,
+    engineHandle: Long,
+    onInterrupted: ((String) -> Unit)? = null,
+  ) {
     if (engineHandle == 0L) {
       throw IllegalArgumentException("Invalid native engine handle")
     }
     if (running.getAndSet(true)) return
+
+    requestFocus(context, onInterrupted)
 
     val minBuf = AudioRecord.getMinBufferSize(
       SAMPLE_RATE,
@@ -54,6 +74,7 @@ class AudioCapture {
     }
     if (rec == null) {
       running.set(false)
+      abandonFocus()
       throw IllegalStateException("Failed to initialize AudioRecord")
     }
 
@@ -92,7 +113,10 @@ class AudioCapture {
   }
 
   fun stop() {
-    if (!running.getAndSet(false)) return
+    if (!running.getAndSet(false)) {
+      abandonFocus()
+      return
+    }
     val rec = recorder
     recorder = null
     try {
@@ -107,6 +131,60 @@ class AudioCapture {
       } catch (_: InterruptedException) {
       }
     }
+    abandonFocus()
+  }
+
+  private fun requestFocus(context: Context, onInterrupted: ((String) -> Unit)?) {
+    val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+      ?: return
+    audioManager = am
+
+    val listener = AudioManager.OnAudioFocusChangeListener { change ->
+      if (change == AudioManager.AUDIOFOCUS_LOSS ||
+        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+      ) {
+        if (running.get()) {
+          stop()
+          onInterrupted?.let { cb ->
+            mainHandler.post { cb("audio_focus_lost") }
+          }
+        }
+      }
+    }
+    focusListener = listener
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val attrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+      val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+        .setAudioAttributes(attrs)
+        .setOnAudioFocusChangeListener(listener, mainHandler)
+        .build()
+      focusRequest = req
+      am.requestAudioFocus(req)
+    } else {
+      @Suppress("DEPRECATION")
+      am.requestAudioFocus(
+        listener,
+        AudioManager.STREAM_MUSIC,
+        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+      )
+    }
+  }
+
+  private fun abandonFocus() {
+    val am = audioManager ?: return
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      focusRequest?.let { am.abandonAudioFocusRequest(it) }
+      focusRequest = null
+    } else {
+      @Suppress("DEPRECATION")
+      focusListener?.let { am.abandonAudioFocus(it) }
+    }
+    focusListener = null
+    audioManager = null
   }
 
   @SuppressLint("MissingPermission")

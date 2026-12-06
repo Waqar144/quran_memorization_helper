@@ -35,6 +35,7 @@ class Settings extends ChangeNotifier {
   bool _tapToShowTranslation = false;
   bool _colorMutashabihat = true;
   bool _reflowMode = false;
+  bool _enableMistakeDetection = false;
   TemporaryState temporaryState = TemporaryState();
 
   // constants
@@ -131,6 +132,15 @@ class Settings extends ChangeNotifier {
     }
   }
 
+  bool get enableMistakeDetection => _enableMistakeDetection;
+  set enableMistakeDetection(bool s) {
+    if (s != _enableMistakeDetection) {
+      _enableMistakeDetection = s;
+      notifyListeners();
+      persist();
+    }
+  }
+
   factory Settings() {
     return _instance;
   }
@@ -145,6 +155,7 @@ class Settings extends ChangeNotifier {
       'reflowMode': _reflowMode,
       'fontSize': _fontSize,
       'fixedLayoutFontSize': _fixedLayoutFontSize,
+      'enableMistakeDetection': _enableMistakeDetection,
     };
   }
 
@@ -157,6 +168,7 @@ class Settings extends ChangeNotifier {
     _tapToShowTranslation = json["tapToShowTranslation"] ?? false;
     _mushaf = Mushaf.values[json["mushaf"] ?? Mushaf.Indopak16Line.index];
     _reflowMode = json["reflowMode"] ?? false;
+    _enableMistakeDetection = json["enableMistakeDetection"] ?? false;
     _fontSize = json["fontSize"] ?? _minFontSize;
     if (_fontSize < _minFontSize) {
       _fontSize = _minFontSize;

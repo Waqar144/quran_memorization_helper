@@ -445,6 +445,23 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  Widget _recitationModelInfo() {
+    return ListTile(
+      leading: const Icon(Icons.mic),
+      title: const Text("Recitation Following Model"),
+      subtitle: const Text(
+        "Powered by Tilawa (tilawa.dev), licensed under CC BY 4.0. "
+        "Runs 100% offline on your device.",
+      ),
+      onTap: () async {
+        await launchUrl(
+          Uri.parse("https://tilawa.dev"),
+          mode: LaunchMode.externalApplication,
+        );
+      },
+    );
+  }
+
   Widget _version() {
     return ListTile(
       leading: const Icon(Icons.app_settings_alt),
@@ -535,6 +552,7 @@ class _SettingsPageState extends State<SettingsPage> {
           _email(),
           const Divider(),
           _translationInfo(),
+          _recitationModelInfo(),
           _licenses(),
           _version(),
         ],

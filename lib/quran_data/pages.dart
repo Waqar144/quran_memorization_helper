@@ -237,6 +237,36 @@ int? firstAyahOfPage(int pageIdx, Mushaf mushaf) {
   return null;
 }
 
+/// Returns the inclusive `(firstAyah, lastAyah)` visible on [pageIdx]
+/// (or `[pageIdx, pageIdx + 1]` when [dualPage] is true).
+(int, int)? pageAyahRange(
+  int pageIdx,
+  Mushaf mushaf, {
+  bool dualPage = false,
+}) {
+  final pages = switch (mushaf) {
+    Mushaf.Indopak16Line => pages16Indopak,
+    Mushaf.Uthmani15Line => pages15Uthmani,
+    Mushaf.Indopak15Line => pages15Indopak,
+    Mushaf.Indopak13Line => pages13Indopak,
+  };
+  if (pageIdx < 0 || pageIdx >= pages.length) return null;
+  int? first;
+  int? last;
+  final endPage =
+      dualPage && pageIdx + 1 < pages.length ? pageIdx + 1 : pageIdx;
+  for (int p = pageIdx; p <= endPage; p++) {
+    for (final l in pages[p].lines) {
+      if (l.ayahIdx >= 0) {
+        first ??= l.ayahIdx;
+        last = l.ayahIdx;
+      }
+    }
+  }
+  if (first == null || last == null) return null;
+  return (first, last);
+}
+
 final Uint16List surah16LinePageOffset = Uint16List.fromList(<int>[
   0, // 1
   1, // 2

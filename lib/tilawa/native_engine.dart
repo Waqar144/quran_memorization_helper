@@ -489,6 +489,20 @@ class NativeAudioCapture {
     'org.quran_rev_helper/tilawaAudio',
   );
 
+  static void Function(String reason)? _onInterrupted;
+  static bool _handlerRegistered = false;
+
+  static void _ensureHandler() {
+    if (_handlerRegistered) return;
+    _handlerRegistered = true;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'onInterrupted') {
+        final reason = call.arguments?.toString() ?? 'interrupted';
+        _onInterrupted?.call(reason);
+      }
+    });
+  }
+
   static Future<bool> hasPermission() async {
     if (!Platform.isAndroid) return false;
     return (await _channel.invokeMethod<bool>('hasPermission')) ?? false;
@@ -499,16 +513,22 @@ class NativeAudioCapture {
     return (await _channel.invokeMethod<bool>('requestPermission')) ?? false;
   }
 
-  static Future<void> start({required int engineHandle}) async {
+  static Future<void> start({
+    required int engineHandle,
+    void Function(String reason)? onInterrupted,
+  }) async {
     if (!Platform.isAndroid) {
       throw UnsupportedError('Native mic capture is only implemented on Android');
     }
+    _ensureHandler();
+    _onInterrupted = onInterrupted;
     await _channel.invokeMethod<void>('startCapture', {
       'engineHandle': engineHandle,
     });
   }
 
   static Future<void> stop() async {
+    _onInterrupted = null;
     if (!Platform.isAndroid) return;
     await _channel.invokeMethod<void>('stopCapture');
   }
