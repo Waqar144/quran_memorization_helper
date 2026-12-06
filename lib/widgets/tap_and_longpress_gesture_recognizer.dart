@@ -54,9 +54,9 @@ class TapAndLongPressGestureRecognizer extends TapGestureRecognizer {
       if (!_longPressAccepted) {
         _up = event;
         _checkTapUp();
-        // event is handled, tell base call to cancel it
-        super.handlePrimaryPointer(const PointerCancelEvent());
       }
+      // event is handled, tell base class to reset its internal _down/_up state
+      super.handlePrimaryPointer(const PointerCancelEvent());
       _resetTap();
       _resetLongPress();
     } else if (event is PointerCancelEvent) {
@@ -113,6 +113,7 @@ class TapAndLongPressGestureRecognizer extends TapGestureRecognizer {
   @override
   void resolve(GestureDisposition disposition) {
     if (disposition == GestureDisposition.rejected) {
+      _resetTap();
       if (_longPressAccepted) {
         // This can happen if the gesture has been canceled. For example when
         // the buttons have changed.

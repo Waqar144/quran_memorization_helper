@@ -23,6 +23,7 @@ import 'package:quran_memorization_helper/quran_data/page_layout_types.dart'
     as layout;
 import 'package:quran_memorization_helper/utils/utils.dart';
 import 'package:quran_memorization_helper/widgets/mutashabiha_ayat_list_item.dart';
+import 'package:quran_memorization_helper/widgets/quran_line.dart';
 import 'package:quran_memorization_helper/widgets/tap_and_longpress_gesture_recognizer.dart';
 import 'package:quran_memorization_helper/pages/page_constants.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -351,7 +352,8 @@ class _LongPressActionSheetState extends State<LongPressActionSheet> {
 class LineAyah {
   final int ayahIndex;
   final String text;
-  const LineAyah(this.ayahIndex, this.text);
+  final int wordStartInAyahIdx;
+  const LineAyah(this.ayahIndex, this.text, {this.wordStartInAyahIdx = 0});
 }
 
 class Line {
@@ -392,6 +394,7 @@ class _ReadQuranWidget extends State<ReadQuranWidget>
   List<layout.Page> _pages = [];
   List<(int, int)> _dualPages = [];
   List<Mutashabiha> _mutashabihat = [];
+  Set<int> _mutashabihaAyahs = {};
   Translation? _translation;
   final _repaintNotifier = StreamController<int>.broadcast();
 
@@ -462,6 +465,11 @@ class _ReadQuranWidget extends State<ReadQuranWidget>
     // we lazy load the mutashabiha ayat text
     _pages = _getPageLayoutList();
     _mutashabihat = await importAllMutashabihat();
+    _mutashabihaAyahs = {
+      for (final m in _mutashabihat)
+        for (final a in m.src.surahAyahIndexes)
+          toAbsoluteAyahOffset(m.src.surahIdx, a),
+    };
 
     _dualPages = [];
     if (Settings.instance.temporaryState.dualPage) {
@@ -480,20 +488,9 @@ class _ReadQuranWidget extends State<ReadQuranWidget>
   }
 
   bool _isMutashabihaAyat(int surahAyahIdx, int surahIdx) {
-    // _mutashabihat is sorted
-    final it = _mutashabihat
-        .skipWhile((m) => m.src.surahIdx < surahIdx)
-        .takeWhile(
-          (m) =>
-              m.src.surahIdx == surahIdx &&
-              m.src.surahAyahIndexes.first <= surahAyahIdx,
-        );
-    for (final m in it) {
-      if (m.src.surahAyahIndexes.contains(surahAyahIdx)) {
-        return true;
-      }
-    }
-    return false;
+    return _mutashabihaAyahs.contains(
+      toAbsoluteAyahOffset(surahIdx, surahAyahIdx),
+    );
   }
 
   List<Mutashabiha> _getMutashabihaAyat(int surahAyahIdx, int surahIdx) {
@@ -703,9 +700,18 @@ class _ReadQuranWidget extends State<ReadQuranWidget>
         nextAyah,
         nextAyahStart,
       );
-      List<LineAyah> lineAyahs = ayahsForRanges
-          .map((a) => LineAyah(a.$1, a.$2))
-          .toList(growable: false);
+      List<LineAyah> lineAyahs = List<LineAyah>.generate(
+        ayahsForRanges.length,
+        (i) {
+          final a = ayahsForRanges[i];
+          return LineAyah(
+            a.$1,
+            a.$2,
+            wordStartInAyahIdx: i == 0 ? start : 0,
+          );
+        },
+        growable: false,
+      );
       pageLines[currentLine] = Line(lineAyahs);
     }
     return pageLines;
@@ -844,14 +850,9 @@ class PageWidget extends StatefulWidget {
 
 class _PageWidgetState extends State<PageWidget> {
   StreamSubscription<int>? _subscription;
-  // Recognizers attached to the text spans of the last build, they must be
-  // disposed by us
+  // Recognizers attached to the text spans of the last reflow-mode build;
+  // fixed-layout lines each own a single persistent recognizer in RenderQuranLine.
   final List<GestureRecognizer> _recognizers = [];
-
-  // These variables are used to optimize ayah portion lookup in the
-  // full ayah text
-  int _lastAyahIdx = -1;
-  int _lastRenderedWordIdx = -1;
 
   @override
   void initState() {
@@ -975,86 +976,153 @@ class _PageWidgetState extends State<PageWidget> {
     );
   }
 
-  // Finds the correct position of the first word of the line
-  // in the full ayah text
-  static int getFirstWordIndex(
-    String fullAyah,
-    String currentLine,
-    int startSearchAt,
-  ) {
-    // Find the position of currentLine in full Ayah
-    int match = fullAyah.indexOf(currentLine, startSearchAt);
-    if (match == -1) {
-      throw "Didn't find anything, bug!\n$currentLine\n$fullAyah";
-    }
-
-    // Find the index of first word
-    int s = fullAyah.indexOf("\u200c");
-    int wordIndex = 0;
-    while (true) {
-      if (s >= match) break;
-      s = fullAyah.indexOf("\u200c", s + 1);
-      wordIndex++;
-    }
-    return wordIndex;
-  }
-
   T _addRecognizer<T extends GestureRecognizer>(T recognizer) {
     _recognizers.add(recognizer);
     return recognizer;
   }
 
-  List<TextSpan> _buildLineSpans(
+  /// Builds fixed-layout word tokens for [RenderQuranLine].
+  List<QuranLineWord> _buildLineWords(
     Line line,
-    int lineIdx,
-    List<(int ayahIndex, int, int, Ayat?, bool, String)> ayahData,
-    ThemeData themeData, {
-    required bool reflowMode,
-  }) {
+    List<(int ayahIndex, int, int, Ayat?, bool)> ayahData,
+    ThemeData themeData,
+    Mushaf mushaf,
+  ) {
+    final wordsOut = <QuranLineWord>[];
+    final isIndoPk = isIndoPak(mushaf);
+    final darkMode = themeData.brightness == Brightness.dark;
+    final portionBg =
+        darkMode ? Colors.lightGreen.withAlpha(180) : Colors.lightGreen;
+    final rukuBg =
+        darkMode ? Colors.amber.shade700.withAlpha(125) : Colors.amber.shade100;
+    final markedWordBg =
+        darkMode ? Colors.red.withAlpha(80) : Colors.red.shade100;
+    final mutColor = darkMode ? Colors.indigo.shade200 : Colors.indigo;
+    final highlightBg =
+        darkMode ? Colors.yellow.withAlpha(80) : Colors.yellow.shade300;
+
+    for (final a in line.lineAyahs) {
+      final (_, _, _, Ayat? ayahInDb, bool isMutashabihaAyat) = ayahData
+          .firstWhere(
+            (data) => data.$1 == a.ayahIndex,
+            orElse: () {
+              throw "Unexpected unable to find the index for given ayahIdx: ${a.ayahIndex}";
+            },
+          );
+
+      final isHighlighted =
+          widget.ayahsToHighlight?.contains(a.ayahIndex) ?? false;
+      final rawWords = a.text.split('\u200c');
+      int lastNonEmpty = rawWords.length - 1;
+      while (lastNonEmpty >= 0 && rawWords[lastNonEmpty].isEmpty) {
+        lastNonEmpty--;
+      }
+
+      int wordIdx = a.wordStartInAyahIdx;
+      for (int idx = 0; idx <= lastNonEmpty; idx++) {
+        final w = rawWords[idx];
+        if (w.isEmpty) continue;
+
+        if (w.contains("\u06dd")) {
+          if (isIndoPk) {
+            final kind = isPortion(a.ayahIndex);
+            if (kind != PortionKind.none) {
+              wordsOut.add(
+                QuranLineWord(
+                  text: glyphForPortionKind(kind),
+                  ayahIndex: a.ayahIndex,
+                  wordIndex: -1,
+                  kind: QuranWordKind.portionGlyph,
+                  backgroundColor: portionBg,
+                ),
+              );
+            }
+          }
+
+          final ruku = isIndoPk ? getRukuData(a.ayahIndex) : null;
+          final hasRukuMarker = ruku != null;
+          wordsOut.add(
+            QuranLineWord(
+              text: w,
+              ayahIndex: a.ayahIndex,
+              wordIndex: wordIdx,
+              kind:
+                  hasRukuMarker
+                      ? QuranWordKind.rukuMarker
+                      : QuranWordKind.ayahMarker,
+              backgroundColor: hasRukuMarker ? rukuBg : null,
+              spaceAfter: true,
+            ),
+          );
+          wordIdx++;
+          continue;
+        }
+
+        Color? textColor;
+        Color? bgColor;
+        if (ayahInDb != null) {
+          if (ayahInDb.markedWords.contains(wordIdx)) {
+            textColor = Colors.red;
+            bgColor = markedWordBg;
+          } else if (isMutashabihaAyat) {
+            textColor = mutColor;
+            bgColor = markedWordBg;
+          } else {
+            bgColor = markedWordBg;
+          }
+        } else if (isMutashabihaAyat) {
+          textColor = mutColor;
+        }
+
+        if (isHighlighted) {
+          bgColor = highlightBg;
+        }
+
+        wordsOut.add(
+          QuranLineWord(
+            text: w,
+            ayahIndex: a.ayahIndex,
+            wordIndex: wordIdx,
+            kind: QuranWordKind.word,
+            textColor: textColor,
+            backgroundColor: bgColor,
+            spaceAfter: idx != lastNonEmpty,
+          ),
+        );
+        wordIdx++;
+      }
+    }
+    return wordsOut;
+  }
+
+  List<TextSpan> _buildReflowLineSpans(
+    Line line,
+    List<(int ayahIndex, int, int, Ayat?, bool)> ayahData,
+    ThemeData themeData,
+  ) {
     List<TextSpan> spans = [];
     final isIndoPk = isIndoPak(Settings.instance.mushaf);
     bool darkMode = themeData.brightness == Brightness.dark;
 
     for (final a in line.lineAyahs) {
-      final (
-        _,
-        int surahIdx,
-        int surahAyahIdx,
-        Ayat? ayahInDb,
-        bool isMutashabihaAyat,
-        String fullAyahText,
-      ) = ayahData.firstWhere(
-        (data) {
-          return data.$1 == a.ayahIndex;
-        },
-        orElse: () {
-          throw "Unexpected unable to find the index for given ayahIdx: ${a.ayahIndex}";
-        },
-      );
+      final (_, _, _, Ayat? ayahInDb, bool isMutashabihaAyat) = ayahData
+          .firstWhere(
+            (data) => data.$1 == a.ayahIndex,
+            orElse: () {
+              throw "Unexpected unable to find the index for given ayahIdx: ${a.ayahIndex}";
+            },
+          );
 
-      String text = a.text;
-
-      int startSearchAt = 0;
-      if (_lastAyahIdx == a.ayahIndex) {
-        // start search in the full ayah text after the
-        // last rendered word
-        startSearchAt = _lastRenderedWordIdx;
-      }
-      _lastAyahIdx = a.ayahIndex;
-
-      List<String> words = text.split('\u200c'); // zwj
-      int i = getFirstWordIndex(fullAyahText, text, startSearchAt);
-
+      final words = a.text.split('\u200c');
       int lastWordInLineIndex = words.length - 1;
-      if (words.last.isEmpty) {
-        lastWordInLineIndex -= 1;
+      while (lastWordInLineIndex >= 0 && words[lastWordInLineIndex].isEmpty) {
+        lastWordInLineIndex--;
       }
 
-      for (final (idx, w) in words.indexed) {
-        if (w.isEmpty) {
-          i++;
-          continue;
-        }
+      int i = a.wordStartInAyahIdx;
+      for (int idx = 0; idx <= lastWordInLineIndex; idx++) {
+        final w = words[idx];
+        if (w.isEmpty) continue;
 
         int wordIdx = i;
         TextStyle? style;
@@ -1063,7 +1131,6 @@ class _PageWidgetState extends State<PageWidget> {
           if (isIndoPk) {
             final kind = isPortion(a.ayahIndex);
             if (kind != PortionKind.none) {
-              glyphForPortionKind(kind);
               spans.add(
                 TextSpan(
                   text: glyphForPortionKind(kind),
@@ -1136,14 +1203,10 @@ class _PageWidgetState extends State<PageWidget> {
         // word
         spans.add(TextSpan(recognizer: tapHandler, text: w, style: style));
         // space
-        if (reflowMode || idx != lastWordInLineIndex) {
-          spans.add(TextSpan(text: ' ', style: style));
-        }
+        spans.add(TextSpan(text: ' ', style: style));
 
         i++;
       }
-
-      _lastRenderedWordIdx = i;
     }
     return spans;
   }
@@ -1155,77 +1218,6 @@ class _PageWidgetState extends State<PageWidget> {
       fontSize: fontSize,
       letterSpacing: 0,
       wordSpacing: wordSpacing,
-    );
-  }
-
-  double _getWordSpacing(
-    int lineIdx,
-    List<TextSpan> spans,
-    double width,
-    TextStyle style,
-    Mushaf mushaf,
-  ) {
-    final textPainter = TextPainter(
-      text: TextSpan(children: spans, style: style),
-      textDirection: TextDirection.rtl,
-      maxLines: 1,
-    );
-    textPainter.layout();
-    var diffW = (min(width, 700) - textPainter.width);
-    textPainter.dispose();
-
-    if (diffW > 10) {
-      if (isSurahLastLine(widget.pageIndex, lineIdx, mushaf)) {
-        return 2;
-      }
-      int spaces = 0;
-      for (final s in spans) {
-        if (s.text == ' ') spaces++;
-      }
-      return (spaces > 0 ? diffW / (spaces) : 1).roundToDouble();
-    } else {
-      diffW = diffW.abs();
-      if (diffW < 10) {
-        return 2;
-      } else if (diffW < 20) {
-        return 1;
-      } else {
-        return 0;
-      }
-    }
-  }
-
-  Widget _buildLine(
-    Line line,
-    int lineIdx,
-    List<(int, int, int, Ayat?, bool, String)> ayahData,
-    double fontSize,
-    double width,
-    TextStyle style,
-    ThemeData themeData,
-    Mushaf mushaf,
-  ) {
-    final spans = _buildLineSpans(
-      line,
-      lineIdx,
-      ayahData,
-      themeData,
-      reflowMode: false,
-    );
-    // dont try to space first two pages
-    int firstTwo = isIndoPak(Settings.instance.mushaf) ? 3 : 2;
-    final wordSpacing =
-        widget.pageNumber < firstTwo
-            ? 1.0
-            : _getWordSpacing(lineIdx, spans, width, style, mushaf);
-
-    return Text.rich(
-      TextSpan(children: spans),
-      textDirection: TextDirection.rtl,
-      softWrap: false,
-      maxLines: 1,
-      // min(26, (rowHeight / 1.8).floorToDouble()),
-      style: style.copyWith(wordSpacing: wordSpacing),
     );
   }
 
@@ -1324,7 +1316,7 @@ class _PageWidgetState extends State<PageWidget> {
 
   List<Widget> _reflowModeText(
     double rowHeight,
-    List<(int, int, int, Ayat?, bool, String)> ayahData,
+    List<(int, int, int, Ayat?, bool)> ayahData,
     ThemeData themeData,
   ) {
     List<Widget> widgets = [];
@@ -1348,9 +1340,7 @@ class _PageWidgetState extends State<PageWidget> {
         continue;
       }
 
-      spans.addAll(
-        _buildLineSpans(line, lineIdx, ayahData, themeData, reflowMode: true),
-      );
+      spans.addAll(_buildReflowLineSpans(line, ayahData, themeData));
     }
     if (spans.isNotEmpty) {
       widgets.add(
@@ -1372,10 +1362,9 @@ class _PageWidgetState extends State<PageWidget> {
     return Settings.instance.fixedLayoutFontSize;
   }
 
-  List<Widget> _pageLines(double rowHeight, double rowWidth) {
+  List<Widget> _pageLines(double rowHeight) {
     int lastAyah = -1;
-    List<(int, int, int, Ayat?, bool, String)> ayahData = [];
-    ayahData.length = 0;
+    List<(int, int, int, Ayat?, bool)> ayahData = [];
     final colorMutashabihat = Settings.instance.colorMutashabihat;
 
     for (final l in widget._pageLines) {
@@ -1390,7 +1379,6 @@ class _PageWidgetState extends State<PageWidget> {
           final int surahIdx = surahForAyah(a.ayahIndex);
           final int surahAyahIdx = toSurahAyahOffset(surahIdx, a.ayahIndex);
           final Ayat? ayahInDb = widget.getAyatInDB(a.ayahIndex);
-          final text = QuranText.instance.ayahText(a.ayahIndex);
           final bool isMutashabihaAyat =
               colorMutashabihat
                   ? widget.isMutashabihaAyat(surahAyahIdx, surahIdx)
@@ -1402,17 +1390,12 @@ class _PageWidgetState extends State<PageWidget> {
             surahAyahIdx,
             ayahInDb,
             isMutashabihaAyat,
-            text,
           ));
         }
       }
     }
 
     final themeData = Theme.of(context);
-
-    // reset cached values before page renders
-    _lastAyahIdx = -1;
-    _lastRenderedWordIdx = -1;
 
     if (Settings.instance.reflowMode) {
       return _reflowModeText(rowHeight, ayahData, themeData);
@@ -1425,8 +1408,8 @@ class _PageWidgetState extends State<PageWidget> {
 
     final mushaf = Settings.instance.mushaf;
     final isIndoPk = isIndoPak(mushaf);
-    final fontSize = _textFontSize();
-    final boxFit = bigScreen ? BoxFit.contain : BoxFit.scaleDown;
+    final int firstTwo = isIndoPk ? 3 : 2;
+    final bool isFirstTwoPages = widget.pageNumber < firstTwo;
     final leftRightBorder = BoxDecoration(
       border: Border.symmetric(
         vertical: BorderSide(color: themeData.dividerColor, width: 1),
@@ -1445,24 +1428,24 @@ class _PageWidgetState extends State<PageWidget> {
       if (!isIndoPk && idx == 0) widgets.add(divider);
 
       const double padding = 4;
+      final lineWords = _buildLineWords(l, ayahData, themeData, mushaf);
+      final centered =
+          isFirstTwoPages || isSurahLastLine(widget.pageIndex, idx, mushaf);
+
       widgets.add(
         Container(
           height: rowHeight,
           width: double.infinity,
           padding: const EdgeInsets.only(left: padding, right: padding),
           decoration: leftRightBorder,
-          child: FittedBox(
-            fit: boxFit,
-            child: _buildLine(
-              l,
-              idx,
-              ayahData,
-              fontSize,
-              rowWidth - (2 * padding),
-              defaultTextStyle,
-              themeData,
-              mushaf,
-            ),
+          child: QuranLine(
+            words: lineWords,
+            baseStyle: defaultTextStyle,
+            lineHeight: rowHeight,
+            centered: centered,
+            allowScaleUp: bigScreen,
+            onWordTapped: widget.onAyahTapped,
+            onRukuTapped: _onRukuTapped,
           ),
         ),
       );
@@ -1492,7 +1475,6 @@ class _PageWidgetState extends State<PageWidget> {
             /*topborder=*/ topBorderHeight);
 
     final double rowHeight = max((height / numPageLines), 10.0);
-    final double rowWidth = MediaQuery.sizeOf(context).width;
     const double padding = 4;
     return Padding(
       padding: const EdgeInsets.only(left: padding, right: padding),
@@ -1505,7 +1487,7 @@ class _PageWidgetState extends State<PageWidget> {
           if (Settings.instance.reflowMode)
             const Divider(color: Colors.grey, height: 1),
           // The actual page text
-          ..._pageLines(rowHeight, rowWidth - (2 * padding)),
+          ..._pageLines(rowHeight),
         ],
       ),
     );

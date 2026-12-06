@@ -1,0 +1,609 @@
+import 'package:flutter/material.dart' hide Page;
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:quran_memorization_helper/models/settings.dart';
+import 'package:quran_memorization_helper/quran_data/fifteen_line_indopak_layout.dart';
+import 'package:quran_memorization_helper/quran_data/fifteen_line_uthmani_layout.dart';
+import 'package:quran_memorization_helper/quran_data/page_layout_types.dart'
+    as layout;
+import 'package:quran_memorization_helper/quran_data/quran_text.dart';
+import 'package:quran_memorization_helper/quran_data/sixteen_line_indopak_layout.dart';
+import 'package:quran_memorization_helper/quran_data/surahs.dart';
+import 'package:quran_memorization_helper/quran_data/thirteen_line_indopak_layout.dart';
+import 'package:quran_memorization_helper/widgets/quran_line.dart';
+
+List<QuranLineWord> _wordsForLayoutLine(
+  List<layout.Page> pages,
+  int pageIndex,
+  int lineIdx,
+) {
+  final page = pages[pageIndex];
+  final l = page.lines[lineIdx];
+  final ayah = l.ayahIdx;
+  final start = l.wordStartInAyahIdx;
+  if (ayah < 0) return const [];
+
+  int? nextAyah;
+  int? nextAyahStart;
+  if (lineIdx + 1 < page.lines.length) {
+    if (page.lines[lineIdx + 1].ayahIdx >= 0) {
+      nextAyah = page.lines[lineIdx + 1].ayahIdx;
+      nextAyahStart = page.lines[lineIdx + 1].wordStartInAyahIdx;
+    } else {
+      for (int j = lineIdx + 1; j < page.lines.length; ++j) {
+        if (page.lines[j].ayahIdx >= 0) {
+          nextAyah = page.lines[j].ayahIdx;
+          nextAyahStart = 0;
+          break;
+        } else if (page.lines[j].ayahIdx < 0) {
+          final surah = surahForAyah(ayah);
+          final surahAyah = toSurahAyahOffset(surah, ayah);
+          final surahData = surahDataForIdx(surah);
+          if (surahAyah + 1 < surahData.ayahCount) {
+            nextAyah = toAbsoluteAyahOffset(surah, surahData.ayahCount);
+            nextAyahStart = 0;
+          }
+        }
+      }
+    }
+  } else if (pageIndex + 1 < pages.length) {
+    final nextPage = pages[pageIndex + 1];
+    if (nextPage.lines.first.ayahIdx >= 0) {
+      nextAyah = nextPage.lines.first.ayahIdx;
+      nextAyahStart = nextPage.lines.first.wordStartInAyahIdx;
+    } else {
+      for (int j = 0; j < nextPage.lines.length; ++j) {
+        if (nextPage.lines[j].ayahIdx >= 0) {
+          nextAyah = nextPage.lines[j].ayahIdx;
+          nextAyahStart = 0;
+          break;
+        }
+      }
+    }
+  } else if (pageIndex + 1 == pages.length &&
+      ayah == 6234 &&
+      lineIdx + 1 >= page.lines.length) {
+    nextAyah = 6236;
+    nextAyahStart = 0;
+  }
+
+  final ranges = QuranText.instance.ayahsForRanges(
+    ayah,
+    start,
+    nextAyah,
+    nextAyahStart,
+  );
+  final out = <QuranLineWord>[];
+  for (int r = 0; r < ranges.length; r++) {
+    final (ayahIdx, text) = ranges[r];
+    final raw = text.split('\u200c');
+    int lastNonEmpty = raw.length - 1;
+    while (lastNonEmpty >= 0 && raw[lastNonEmpty].isEmpty) {
+      lastNonEmpty--;
+    }
+    int wordIdx = r == 0 ? start : 0;
+    for (int idx = 0; idx <= lastNonEmpty; idx++) {
+      final w = raw[idx];
+      if (w.isEmpty) continue;
+      final isMarker = w.contains('\u06dd');
+      out.add(
+        QuranLineWord(
+          text: w,
+          ayahIndex: ayahIdx,
+          wordIndex: wordIdx,
+          kind: isMarker ? QuranWordKind.ayahMarker : QuranWordKind.word,
+          spaceAfter: !isMarker && idx != lastNonEmpty,
+        ),
+      );
+      wordIdx++;
+    }
+  }
+  return out;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUpAll(() async {
+    for (final (fam, file) in const [
+      ('Al Mushaf', 'fonts/DigitalKhattIndoPak.otf'),
+      ('Uthmanic', 'fonts/Digital Khatt V2 Font.otf'),
+    ]) {
+      await (FontLoader(fam)..addFont(rootBundle.load(file))).load();
+    }
+  });
+
+  tearDown(() {
+    QuranWordPainterCache.clearUnused();
+  });
+
+  test('wordStartInAyahIdx matches exact QuranText word across all 4 Mushafs', () {
+    for (final (mushaf, pages) in [
+      (Mushaf.Indopak16Line, pages16Indopak),
+      (Mushaf.Indopak15Line, pages15Indopak),
+      (Mushaf.Indopak13Line, pages13Indopak),
+      (Mushaf.Uthmani15Line, pages15Uthmani),
+    ]) {
+      QuranText.instance.loadData(mushaf);
+      final cachedSplit = <int, List<String>>{};
+      int verifiedWords = 0;
+
+      for (int p = 0; p < pages.length; p++) {
+        for (int l = 0; l < pages[p].lines.length; l++) {
+          final words = _wordsForLayoutLine(pages, p, l);
+          for (final w in words) {
+            final fullWords = cachedSplit.putIfAbsent(
+              w.ayahIndex,
+              () => QuranText.instance.ayahText(w.ayahIndex).split('\u200c'),
+            );
+            expect(
+              fullWords[w.wordIndex],
+              equals(w.text),
+              reason:
+                  '$mushaf p=$p l=$l ayah=${w.ayahIndex} word=${w.wordIndex}',
+            );
+            verifiedWords++;
+          }
+        }
+      }
+      expect(verifiedWords, greaterThan(80000));
+    }
+  });
+
+  test(
+    'full-Mushaf regression: 0 dropped words at fractional font sizes across all Mushafs',
+    () {
+      const double maxWidth = 368.0;
+      const double rowHeight = 44.0;
+
+      void checkMushaf(
+        Mushaf mushaf,
+        List<layout.Page> pages,
+        String fontFamily,
+        List<double> fontSizes,
+      ) {
+        QuranText.instance.loadData(mushaf);
+        final allLines = <List<QuranLineWord>>[];
+        for (int p = 0; p < pages.length; p++) {
+          for (int l = 0; l < pages[p].lines.length; l++) {
+            final words = _wordsForLayoutLine(pages, p, l);
+            if (words.isNotEmpty) allLines.add(words);
+          }
+        }
+
+        for (final fs in fontSizes) {
+          final style = TextStyle(
+            fontFamily: fontFamily,
+            fontSize: fs,
+            letterSpacing: 0,
+            color: Colors.black,
+          );
+          final ro = RenderQuranLine(
+            words: const [],
+            baseStyle: style,
+            lineHeight: rowHeight,
+            centered: false,
+            allowScaleUp: false,
+          );
+          for (int idx = 0; idx < allLines.length; idx++) {
+            final words = allLines[idx];
+            ro.updateProperties(
+              words: words,
+              baseStyle: style,
+              lineHeight: rowHeight,
+              centered: false,
+              allowScaleUp: false,
+            );
+            ro.layout(
+              const BoxConstraints(
+                minWidth: maxWidth,
+                maxWidth: maxWidth,
+                minHeight: rowHeight,
+                maxHeight: rowHeight,
+              ),
+              parentUsesSize: true,
+            );
+
+            double prevLeft = maxWidth + 1.0;
+            for (int i = 0; i < words.length; i++) {
+              final r = ro.wordRectAt(i);
+              expect(
+                r.width,
+                greaterThan(0),
+                reason: '$mushaf fs=$fs line=$idx word=$i zero width',
+              );
+              expect(
+                r.height,
+                greaterThan(0),
+                reason: '$mushaf fs=$fs line=$idx word=$i zero height',
+              );
+              expect(
+                r.left,
+                greaterThanOrEqualTo(-0.05),
+                reason: '$mushaf fs=$fs line=$idx word=$i clipped left: $r',
+              );
+              expect(
+                r.right,
+                lessThanOrEqualTo(maxWidth + 0.05),
+                reason: '$mushaf fs=$fs line=$idx word=$i clipped right: $r',
+              );
+              // Strict RTL order: word i sits to the right of word i+1.
+              expect(
+                r.right,
+                lessThanOrEqualTo(prevLeft + 0.05),
+                reason: '$mushaf fs=$fs line=$idx word=$i RTL overlap',
+              );
+              prevLeft = r.left;
+            }
+          }
+          ro.dispose();
+          QuranWordPainterCache.clearUnused();
+        }
+      }
+
+      // Includes every fractional font size that broke SkParagraph in painter_test.dart
+      checkMushaf(
+        Mushaf.Indopak16Line,
+        pages16Indopak,
+        'Al Mushaf',
+        const [24.2, 25.0, 25.4, 26.2, 30.0],
+      );
+      checkMushaf(
+        Mushaf.Indopak15Line,
+        pages15Indopak,
+        'Al Mushaf',
+        const [25.0, 26.2],
+      );
+      checkMushaf(
+        Mushaf.Indopak13Line,
+        pages13Indopak,
+        'Al Mushaf',
+        const [25.0, 26.2],
+      );
+      checkMushaf(
+        Mushaf.Uthmani15Line,
+        pages15Uthmani,
+        'Uthmanic',
+        const [27.6, 28.0, 28.4],
+      );
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  testWidgets(
+    'QuranLine RTL tap, long-press, ruku marker, centered, and scaled-down hit-testing',
+    (tester) async {
+      final tapped = <(int, int, bool)>[];
+      final rukus = <int>[];
+
+      final words = const [
+        QuranLineWord(text: 'بِسْمِ', ayahIndex: 0, wordIndex: 0, spaceAfter: true),
+        QuranLineWord(text: 'اللَّهِ', ayahIndex: 0, wordIndex: 1, spaceAfter: true),
+        QuranLineWord(
+          text: 'الرَّحْمَٰنِ',
+          ayahIndex: 0,
+          wordIndex: 2,
+          spaceAfter: true,
+        ),
+        QuranLineWord(
+          text: 'الرَّحِيمِ',
+          ayahIndex: 0,
+          wordIndex: 3,
+          spaceAfter: true,
+        ),
+        QuranLineWord(
+          text: '۝١',
+          ayahIndex: 0,
+          wordIndex: 4,
+          kind: QuranWordKind.rukuMarker,
+          spaceBefore: true,
+        ),
+      ];
+
+      Future<RenderQuranLine> pumpLine({
+        required double width,
+        required bool centered,
+        double height = 64,
+      }) async {
+        tapped.clear();
+        rukus.clear();
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.rtl,
+            child: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: width,
+                height: height,
+                child: QuranLine(
+                  words: words,
+                  baseStyle: const TextStyle(
+                    fontFamily: 'Al Mushaf',
+                    fontSize: 25,
+                    letterSpacing: 0,
+                    color: Colors.black,
+                  ),
+                  lineHeight: height,
+                  centered: centered,
+                  allowScaleUp: false,
+                  onWordTapped: (a, w, lp) => tapped.add((a, w, lp)),
+                  onRukuTapped: (a) => rukus.add(a),
+                ),
+              ),
+            ),
+          ),
+        );
+        return tester.renderObject<RenderQuranLine>(find.byType(QuranLine));
+      }
+
+      // 1. Justified RTL line (tall enough for scale == 1.0)
+      var ro = await pumpLine(width: 368, centered: false, height: 64);
+      expect(ro.debugScale, equals(1.0));
+      // Justified line must span edge-to-edge [0, 368].
+      expect(ro.wordRectAt(0).right, closeTo(368.0, 0.5));
+      expect(ro.wordRectAt(4).left, closeTo(0.0, 0.5));
+      for (int i = 0; i < 4; i++) {
+        final center = ro.wordRectAt(i).center;
+        await tester.tapAt(center);
+        await tester.pump();
+      }
+      expect(tapped, [
+        (0, 0, false),
+        (0, 1, false),
+        (0, 2, false),
+        (0, 3, false),
+      ]);
+
+      // Tap ruku marker (word 4) -> fires onRukuTapped, not onWordTapped
+      await tester.tapAt(ro.wordRectAt(4).center);
+      await tester.pump();
+      expect(rukus, [0]);
+      expect(tapped.length, 4);
+
+      // Long-press word 2 -> fires onWordTapped with longPress: true
+      await tester.longPressAt(ro.wordRectAt(2).center);
+      await tester.pumpAndSettle();
+      expect(tapped.last, (0, 2, true));
+
+      // 2. Justified RTL line constrained vertically (rowHeight 44 < glyph height 60):
+      // must STILL fill edge-to-edge after vertical scaling!
+      ro = await pumpLine(width: 368, centered: false, height: 44);
+      expect(ro.debugScale, lessThan(1.0));
+      expect(ro.wordRectAt(0).right, closeTo(368.0, 0.5));
+      expect(ro.wordRectAt(4).left, closeTo(0.0, 0.5));
+      await tester.tapAt(ro.wordRectAt(2).center);
+      await tester.pump();
+      expect(tapped, [(0, 2, false)]);
+
+      // 3. Centered line
+      ro = await pumpLine(width: 368, centered: true, height: 64);
+      expect(ro.debugOffsetX, greaterThan(10));
+      await tester.tapAt(ro.wordRectAt(1).center);
+      await tester.pump();
+      expect(tapped, [(0, 1, false)]);
+
+      // 4. Narrow width forcing horizontal scaleDown (scale < 1.0)
+      ro = await pumpLine(width: 120, centered: false, height: 64);
+      expect(ro.debugScale, lessThan(1.0));
+      for (int i = 0; i < 4; i++) {
+        final r = ro.wordRectAt(i);
+        expect(r.left, greaterThanOrEqualTo(-0.05));
+        expect(r.right, lessThanOrEqualTo(120.05));
+        await tester.tapAt(r.center);
+        await tester.pump();
+      }
+      expect(tapped, [
+        (0, 0, false),
+        (0, 1, false),
+        (0, 2, false),
+        (0, 3, false),
+      ]);
+    },
+  );
+
+  testWidgets(
+    'QuranLine wide viewport cap (<=700), landscape gap cap, multi-touch, PageView drag cancel, non-interactive tokens, and cache key isolation',
+    (tester) async {
+      final tapped = <(int, int, bool)>[];
+      final rukus = <int>[];
+
+      const sampleWords = [
+        QuranLineWord(text: 'بِسْمِ', ayahIndex: 0, wordIndex: 0, spaceAfter: true),
+        QuranLineWord(text: 'اللَّهِ', ayahIndex: 0, wordIndex: 1, spaceAfter: true),
+        QuranLineWord(
+          text: 'الرَّحْمَٰنِ',
+          ayahIndex: 0,
+          wordIndex: 2,
+          spaceAfter: true,
+        ),
+        QuranLineWord(
+          text: '½',
+          ayahIndex: 0,
+          wordIndex: -1,
+          kind: QuranWordKind.portionGlyph,
+        ),
+        QuranLineWord(
+          text: '۝١',
+          ayahIndex: 0,
+          wordIndex: 3,
+          kind: QuranWordKind.ayahMarker,
+          spaceAfter: true,
+        ),
+      ];
+
+      // 1. Wide tablet viewport (900px): both justified and dense lines cap within 700px centered column.
+      final denseWords = List<QuranLineWord>.generate(
+        18,
+        (i) => QuranLineWord(
+          text: 'الرَّحْمَٰنِ',
+          ayahIndex: 0,
+          wordIndex: i,
+          spaceAfter: i < 17,
+        ),
+      );
+      const baseStyle = TextStyle(
+        fontFamily: 'Al Mushaf',
+        fontSize: 25,
+        letterSpacing: 0,
+        color: Colors.black,
+      );
+      for (final allowScaleUp in [false, true]) {
+        for (final lineWords in [sampleWords, denseWords]) {
+          final ro = RenderQuranLine(
+            words: lineWords,
+            baseStyle: baseStyle,
+            lineHeight: 60,
+            centered: false,
+            allowScaleUp: allowScaleUp,
+          );
+          ro.layout(
+            const BoxConstraints.tightFor(width: 900, height: 60),
+            parentUsesSize: true,
+          );
+          final leftmost = ro.wordRectAt(lineWords.length - 1).left;
+          final rightmost = ro.wordRectAt(0).right;
+          expect(rightmost - leftmost, lessThanOrEqualTo(700.5));
+          expect(leftmost, greaterThanOrEqualTo(99.5));
+          expect(rightmost, lessThanOrEqualTo(800.5));
+          ro.dispose();
+        }
+      }
+
+      // 2. Vertically compressed landscape phone (700 x 18): justified gap is capped, not stretched to 2000px.
+      {
+        final ro = RenderQuranLine(
+          words: sampleWords,
+          baseStyle: baseStyle,
+          lineHeight: 18,
+          centered: false,
+          allowScaleUp: false,
+        );
+        ro.layout(
+          const BoxConstraints.tightFor(width: 700, height: 18),
+          parentUsesSize: true,
+        );
+        expect(ro.debugGap, lessThanOrEqualTo(95));
+        expect(ro.wordRectAt(sampleWords.length - 1).left, greaterThanOrEqualTo(-0.05));
+        expect(ro.wordRectAt(0).right, lessThanOrEqualTo(700.05));
+        ro.dispose();
+      }
+
+      // Multi-touch directly on QuranLine: finger 1 down on word 0, finger 2 down on word 2,
+      // finger 1 up must fire word 0 (NOT word 2).
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.rtl,
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 368,
+              height: 64,
+              child: QuranLine(
+                words: sampleWords,
+                baseStyle: baseStyle,
+                lineHeight: 64,
+                centered: false,
+                allowScaleUp: false,
+                onWordTapped: (a, w, lp) => tapped.add((a, w, lp)),
+                onRukuTapped: (a) => rukus.add(a),
+              ),
+            ),
+          ),
+        ),
+      );
+      final roDirect = tester.renderObject<RenderQuranLine>(
+        find.byType(QuranLine),
+      );
+      final g1 = await tester.startGesture(
+        roDirect.wordRectAt(0).center,
+        pointer: 10,
+      );
+      final g2 = await tester.startGesture(
+        roDirect.wordRectAt(2).center,
+        pointer: 11,
+      );
+      await g1.up();
+      await g2.up();
+      await tester.pump();
+      expect(tapped, [(0, 0, false)]);
+      tapped.clear();
+
+      // 4. Inside PageView: non-interactive taps, horizontal drag cancel, and subsequent tap reuse.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: PageView(
+              reverse: true,
+              children: [
+                Align(
+                  alignment: Alignment.topLeft,
+                  child: SizedBox(
+                    width: 368,
+                    height: 64,
+                    child: QuranLine(
+                      words: sampleWords,
+                      baseStyle: baseStyle,
+                      lineHeight: 64,
+                      centered: false,
+                      allowScaleUp: false,
+                      onWordTapped: (a, w, lp) => tapped.add((a, w, lp)),
+                      onRukuTapped: (a) => rukus.add(a),
+                    ),
+                  ),
+                ),
+                const SizedBox.expand(),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      final ro = tester.renderObject<RenderQuranLine>(find.byType(QuranLine));
+
+      // Tapping non-interactive portionGlyph (3) and ayahMarker (4) must do nothing.
+      await tester.tapAt(ro.wordRectAt(3).center);
+      await tester.tapAt(ro.wordRectAt(4).center);
+      await tester.pump();
+      expect(tapped, isEmpty);
+      expect(rukus, isEmpty);
+
+      // Horizontal drag inside PageView cancels tap, and subsequent tap still works cleanly.
+      await tester.dragFrom(ro.wordRectAt(1).center, const Offset(-80, 0));
+      await tester.pumpAndSettle();
+      expect(tapped, isEmpty);
+      await tester.tapAt(ro.wordRectAt(1).center);
+      await tester.pump();
+      expect(tapped, [(0, 1, false)]);
+
+      // 4. Cache key isolation: null color vs Colors.transparent must produce distinct entries.
+      QuranWordPainterCache.clearUnused();
+      final roNullColor = RenderQuranLine(
+        words: const [
+          QuranLineWord(text: 'بِسْمِ', ayahIndex: 0, wordIndex: 0),
+        ],
+        baseStyle: const TextStyle(fontFamily: 'Al Mushaf', fontSize: 25),
+        lineHeight: 64,
+        centered: true,
+        allowScaleUp: false,
+      );
+      final roTransparent = RenderQuranLine(
+        words: const [
+          QuranLineWord(
+            text: 'بِسْمِ',
+            ayahIndex: 0,
+            wordIndex: 0,
+            textColor: Colors.transparent,
+          ),
+        ],
+        baseStyle: const TextStyle(fontFamily: 'Al Mushaf', fontSize: 25),
+        lineHeight: 64,
+        centered: true,
+        allowScaleUp: false,
+      );
+      // Should have 2 distinct cached entries for the same text (null vs 0x00000000)
+      expect(QuranWordPainterCache.debugCachedCount, greaterThanOrEqualTo(2));
+      roNullColor.dispose();
+      roTransparent.dispose();
+    },
+  );
+}
