@@ -21,7 +21,7 @@ import 'package:quran_memorization_helper/tilawa/listener.dart';
 import 'package:quran_memorization_helper/tilawa/model_files.dart';
 import 'package:quran_memorization_helper/tilawa/native_engine.dart';
 
-enum RecitationStatus { idle, downloading, loading, searching, following }
+enum RecitationStatus { idle, loading, searching, following }
 
 enum WordDisplay { normal, hidden, current, hinted }
 
@@ -45,12 +45,6 @@ class Recitation extends ChangeNotifier {
   bool get active =>
       status == RecitationStatus.searching ||
       status == RecitationStatus.following;
-
-  /// Model download progress in [0, 1] while downloading.
-  final ValueNotifier<double?> _downloadProgressNotifier = ValueNotifier(null);
-  ValueListenable<double?> get downloadProgressListenable =>
-      _downloadProgressNotifier;
-  double? get downloadProgress => _downloadProgressNotifier.value;
 
   /// Why the last session stopped by itself, if it did; cleared when a session starts.
   final ValueNotifier<String?> _errorNotifier = ValueNotifier(null);
@@ -144,47 +138,31 @@ class Recitation extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<bool> modelPresent() => modelPresentOnDisk();
-
-  Future<void> downloadModel() async {
-    _setStatus(RecitationStatus.downloading);
-    _downloadProgressNotifier.value = 0;
-    try {
-      await downloadModelFile((p) {
-        _downloadProgressNotifier.value = p;
-        notifyListeners();
-      });
-    } finally {
-      _downloadProgressNotifier.value = null;
-      _setStatus(RecitationStatus.idle);
-    }
-  }
-
   Future<void> _ensureLoaded() async {
     if (_engine != null && _reference != null) return;
     _setStatus(RecitationStatus.loading);
     try {
       final sw = Stopwatch()..start();
       _manifest ??= await ModelManifest.loadLite();
-      final modelPath = (await modelFile()).path;
 
-      // Load native ORT engine and 5-gram Reference index in parallel on background isolates.
-      final engineFuture = NativeTilawaEngine.create(
-        modelPath: modelPath,
-        manifestJson: _manifest!.rawJson,
-        numThreads: 1,
-        useXnnpack: false,
-        vadEnabled: true,
-      );
+      // Extract the bundled model (once on first use) in parallel with loading
+      // the 5-gram Reference index on a background isolate.
       final refFuture =
           _reference != null
               ? Future.value(_reference!)
               : Reference.load(_manifest!.tokens, [
                 for (int s = 0; s < 114; s++) toAbsoluteAyahOffset(s, 0),
               ]);
+      final modelPath = (await ensureModelFile()).path;
 
       final modelSw = Stopwatch()..start();
-      _engine = await engineFuture;
+      _engine = await NativeTilawaEngine.create(
+        modelPath: modelPath,
+        manifestJson: _manifest!.rawJson,
+        numThreads: 1,
+        useXnnpack: false,
+        vadEnabled: true,
+      );
       modelSw.stop();
       _reference = await refFuture;
       sw.stop();

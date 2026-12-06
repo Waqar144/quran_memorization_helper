@@ -10,7 +10,6 @@ import 'package:quran_memorization_helper/quran_data/para_bounds.dart';
 import 'package:quran_memorization_helper/quran_data/quran_text.dart';
 import 'package:quran_memorization_helper/quran_data/surahs.dart';
 import 'package:quran_memorization_helper/tilawa/follower.dart';
-import 'package:quran_memorization_helper/tilawa/model_files.dart';
 import 'package:quran_memorization_helper/tilawa/recitation.dart';
 import 'package:quran_memorization_helper/widgets/go_to_surah_ayah_list_view.dart';
 import 'package:quran_memorization_helper/widgets/my_orientation_build.dart';
@@ -119,7 +118,6 @@ class MainPageState extends State<MainPage>
       await rec.stop();
       return;
     }
-    if (!await _ensureRecitationModel()) return;
     try {
       await rec.startMic(
         hintAyah:
@@ -131,62 +129,6 @@ class MainPageState extends State<MainPage>
       );
     } catch (e) {
       if (mounted) showSnackBarMessage(context, error: true, "Error: $e");
-    }
-  }
-
-  /// Asks to download the model if it isn't there yet. Returns whether it's there.
-  Future<bool> _ensureRecitationModel() async {
-    final rec = Recitation.instance;
-    if (await rec.modelPresent()) return true;
-    if (!mounted) return false;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder:
-          (ctx) => AlertDialog(
-            title: const Text("Download recitation model?"),
-            content: Text(
-              "Following your recitation needs a "
-              "${(kModelBytes / 1e6).toStringAsFixed(1)} MB model from tilawa.dev. "
-              "It is downloaded once; recitation is then processed on this device.",
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(false),
-                child: const Text("Cancel"),
-              ),
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(true),
-                child: const Text("Download"),
-              ),
-            ],
-          ),
-    );
-    if (ok != true || !mounted) return false;
-
-    final navigator = Navigator.of(context);
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder:
-          (ctx) => ValueListenableBuilder<double?>(
-            valueListenable: rec.downloadProgressListenable,
-            builder:
-                (ctx, progress, _) => AlertDialog(
-                  title: const Text("Downloading…"),
-                  content: LinearProgressIndicator(value: progress),
-                ),
-          ),
-    );
-    try {
-      await rec.downloadModel();
-      navigator.pop();
-      return true;
-    } catch (e) {
-      navigator.pop();
-      if (mounted) {
-        showSnackBarMessage(context, error: true, "Download failed: $e");
-      }
-      return false;
     }
   }
 
@@ -499,9 +441,7 @@ class MainPageState extends State<MainPage>
         final active =
             status == RecitationStatus.searching ||
             status == RecitationStatus.following;
-        final busy =
-            status == RecitationStatus.loading ||
-            status == RecitationStatus.downloading;
+        final busy = status == RecitationStatus.loading;
         return IconButton(
           tooltip: switch (status) {
             RecitationStatus.searching => "Listening… (tap to stop)",

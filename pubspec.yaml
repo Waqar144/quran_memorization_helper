@@ -72,6 +72,7 @@ flutter:
     - assets/quran_simple.txt
     - assets/tilawa/lite-manifest.json
     - assets/tilawa/phonemes-v3.txt
+    - assets/tilawa/model.onnx
     - android/app/src/main/res/mipmap-hdpi/ic_launcher.png
 
   # An image asset can refer to one or more resolution-specific "variants", see
