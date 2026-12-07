@@ -92,12 +92,26 @@ typedef _WordCacheKey =
 class QuranWordPainterCache {
   QuranWordPainterCache._();
 
-  static const int _maxEntries = 2000;
+  static const int _defaultMaxEntries = 2000;
+
+  @visibleForTesting
+  static int debugMaxEntries = _defaultMaxEntries;
+
   static final LinkedHashMap<_WordCacheKey, _CachedWordPainter> _cache =
       LinkedHashMap<_WordCacheKey, _CachedWordPainter>();
   static final Map<(String?, double), double> _spaceWidthCache = {};
 
   static int get debugCachedCount => _cache.length;
+
+  /// Measures a single word via the production [_acquire] path without retaining
+  /// it in the cache (used by regression tests).
+  @visibleForTesting
+  static Size debugMeasureWord(String text, TextStyle baseStyle) {
+    final entry = _acquire(text, baseStyle, null);
+    final size = Size(entry.width, entry.height);
+    _release(entry);
+    return size;
+  }
 
   static _CachedWordPainter _acquire(
     String text,
@@ -135,7 +149,7 @@ class QuranWordPainterCache {
   static void _release(_CachedWordPainter entry) {
     entry.refCount--;
     assert(entry.refCount >= 0);
-    if (_cache.length > _maxEntries) {
+    if (_cache.length > debugMaxEntries) {
       _evictIfNeeded();
     }
   }
@@ -192,9 +206,9 @@ class QuranWordPainterCache {
   }
 
   static void _evictIfNeeded() {
-    if (_cache.length <= _maxEntries) return;
+    if (_cache.length <= debugMaxEntries) return;
     final toRemove = <_WordCacheKey>[];
-    int excess = _cache.length - _maxEntries;
+    int excess = _cache.length - debugMaxEntries;
     for (final e in _cache.entries) {
       if (excess <= 0) break;
       if (e.value.refCount == 0) {

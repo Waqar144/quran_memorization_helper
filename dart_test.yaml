@@ -1,0 +1,3 @@
+tags:
+  slow:
+    skip: "Slow exhaustive test; run with `flutter test --run-skipped`"

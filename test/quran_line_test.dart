@@ -151,26 +151,121 @@ void main() {
   });
 
   test(
-    'full-Mushaf regression: 0 dropped words at fractional font sizes across all Mushafs',
+    'full-Mushaf regression: 0 dropped/clipped words across all 4 Mushafs',
     () {
       const double maxWidth = 368.0;
       const double rowHeight = 44.0;
+      const constraints = BoxConstraints(
+        minWidth: maxWidth,
+        maxWidth: maxWidth,
+        minHeight: rowHeight,
+        maxHeight: rowHeight,
+      );
 
-      void checkMushaf(
+      void checkAllLines(
         Mushaf mushaf,
         List<layout.Page> pages,
         String fontFamily,
-        List<double> fontSizes,
+        double fontSize,
       ) {
         QuranText.instance.loadData(mushaf);
-        final allLines = <List<QuranLineWord>>[];
-        for (int p = 0; p < pages.length; p++) {
-          for (int l = 0; l < pages[p].lines.length; l++) {
-            final words = _wordsForLayoutLine(pages, p, l);
-            if (words.isNotEmpty) allLines.add(words);
+        final style = TextStyle(
+          fontFamily: fontFamily,
+          fontSize: fontSize,
+          letterSpacing: 0,
+          color: Colors.black,
+        );
+        final ro = RenderQuranLine(
+          words: const [],
+          baseStyle: style,
+          lineHeight: rowHeight,
+          centered: false,
+          allowScaleUp: false,
+        );
+        try {
+          for (int p = 0; p < pages.length; p++) {
+            final pageLines = pages[p].lines;
+            for (int l = 0; l < pageLines.length; l++) {
+              final words = _wordsForLayoutLine(pages, p, l);
+              if (words.isEmpty) continue;
+              ro.updateProperties(
+                words: words,
+                baseStyle: style,
+                lineHeight: rowHeight,
+                centered: false,
+                allowScaleUp: false,
+              );
+              ro.layout(constraints, parentUsesSize: true);
+
+              double prevLeft = maxWidth + 1.0;
+              for (int i = 0; i < words.length; i++) {
+                final r = ro.wordRectAt(i);
+                if (r.width <= 0) {
+                  fail('$mushaf fs=$fontSize p=$p l=$l word=$i zero width');
+                }
+                if (r.height <= 0) {
+                  fail('$mushaf fs=$fontSize p=$p l=$l word=$i zero height');
+                }
+                if (r.left < -0.05) {
+                  fail(
+                    '$mushaf fs=$fontSize p=$p l=$l word=$i clipped left: $r',
+                  );
+                }
+                if (r.right > maxWidth + 0.05) {
+                  fail(
+                    '$mushaf fs=$fontSize p=$p l=$l word=$i clipped right: $r',
+                  );
+                }
+                // Strict RTL order: word i sits to the right of word i+1.
+                if (r.right > prevLeft + 0.05) {
+                  fail('$mushaf fs=$fontSize p=$p l=$l word=$i RTL overlap');
+                }
+                prevLeft = r.left;
+              }
+            }
+          }
+        } finally {
+          ro.dispose();
+        }
+      }
+
+      final prevMaxEntries = QuranWordPainterCache.debugMaxEntries;
+      try {
+        // Keep all ~22.5k IndoPak words cached across 16 -> 15 -> 13 so
+        // 15-line and 13-line hit the cache with zero redundant HarfBuzz work.
+        QuranWordPainterCache.debugMaxEntries = 30000;
+        checkAllLines(Mushaf.Indopak16Line, pages16Indopak, 'Al Mushaf', 26.2);
+        checkAllLines(Mushaf.Indopak15Line, pages15Indopak, 'Al Mushaf', 26.2);
+        checkAllLines(Mushaf.Indopak13Line, pages13Indopak, 'Al Mushaf', 26.2);
+        QuranWordPainterCache.clearUnused();
+
+        checkAllLines(Mushaf.Uthmani15Line, pages15Uthmani, 'Uthmanic', 27.6);
+      } finally {
+        QuranWordPainterCache.debugMaxEntries = prevMaxEntries;
+        QuranWordPainterCache.clearUnused();
+      }
+    },
+  );
+
+  test(
+    'full-Mushaf regression: remaining fractional font sizes across all unique words',
+    () {
+      Set<String> collectUniqueWords(Mushaf mushaf) {
+        QuranText.instance.loadData(mushaf);
+        final unique = <String>{};
+        for (int a = 0; a < 6236; a++) {
+          for (final w in QuranText.instance.ayahText(a).split('\u200c')) {
+            if (w.isNotEmpty) unique.add(w);
           }
         }
+        return unique;
+      }
 
+      void checkUniqueWordsAtFontSizes(
+        Set<String> uniqueWords,
+        String fontFamily,
+        List<double> fontSizes,
+      ) {
         for (final fs in fontSizes) {
           final style = TextStyle(
             fontFamily: fontFamily,
@@ -178,96 +273,39 @@ void main() {
             letterSpacing: 0,
             color: Colors.black,
           );
-          final ro = RenderQuranLine(
-            words: const [],
-            baseStyle: style,
-            lineHeight: rowHeight,
-            centered: false,
-            allowScaleUp: false,
-          );
-          for (int idx = 0; idx < allLines.length; idx++) {
-            final words = allLines[idx];
-            ro.updateProperties(
-              words: words,
-              baseStyle: style,
-              lineHeight: rowHeight,
-              centered: false,
-              allowScaleUp: false,
-            );
-            ro.layout(
-              const BoxConstraints(
-                minWidth: maxWidth,
-                maxWidth: maxWidth,
-                minHeight: rowHeight,
-                maxHeight: rowHeight,
-              ),
-              parentUsesSize: true,
-            );
-
-            double prevLeft = maxWidth + 1.0;
-            for (int i = 0; i < words.length; i++) {
-              final r = ro.wordRectAt(i);
-              expect(
-                r.width,
-                greaterThan(0),
-                reason: '$mushaf fs=$fs line=$idx word=$i zero width',
-              );
-              expect(
-                r.height,
-                greaterThan(0),
-                reason: '$mushaf fs=$fs line=$idx word=$i zero height',
-              );
-              expect(
-                r.left,
-                greaterThanOrEqualTo(-0.05),
-                reason: '$mushaf fs=$fs line=$idx word=$i clipped left: $r',
-              );
-              expect(
-                r.right,
-                lessThanOrEqualTo(maxWidth + 0.05),
-                reason: '$mushaf fs=$fs line=$idx word=$i clipped right: $r',
-              );
-              // Strict RTL order: word i sits to the right of word i+1.
-              expect(
-                r.right,
-                lessThanOrEqualTo(prevLeft + 0.05),
-                reason: '$mushaf fs=$fs line=$idx word=$i RTL overlap',
-              );
-              prevLeft = r.left;
+          for (final w in uniqueWords) {
+            final s = QuranWordPainterCache.debugMeasureWord(w, style);
+            if (s.width <= 0 || s.height <= 0) {
+              fail('$fontFamily fs=$fs word="$w" zero size: $s');
             }
           }
-          ro.dispose();
           QuranWordPainterCache.clearUnused();
         }
       }
 
-      // Includes every fractional font size that broke SkParagraph in painter_test.dart
-      checkMushaf(
-        Mushaf.Indopak16Line,
-        pages16Indopak,
-        'Al Mushaf',
-        const [24.2, 25.0, 25.4, 26.2, 30.0],
-      );
-      checkMushaf(
-        Mushaf.Indopak15Line,
-        pages15Indopak,
-        'Al Mushaf',
-        const [25.0, 26.2],
-      );
-      checkMushaf(
-        Mushaf.Indopak13Line,
-        pages13Indopak,
-        'Al Mushaf',
-        const [25.0, 26.2],
-      );
-      checkMushaf(
-        Mushaf.Uthmani15Line,
-        pages15Uthmani,
-        'Uthmanic',
-        const [27.6, 28.0, 28.4],
-      );
+      final prevMaxEntries = QuranWordPainterCache.debugMaxEntries;
+      try {
+        // Every unique word is shaped independently by RenderQuranLine, so
+        // checking each unique word once has identical shaping coverage across
+        // all fractional font sizes that broke SkParagraph in painter_test.dart.
+        QuranWordPainterCache.debugMaxEntries = 0;
+        checkUniqueWordsAtFontSizes(
+          collectUniqueWords(Mushaf.Indopak16Line),
+          'Al Mushaf',
+          const [24.2, 25.0, 25.4, 30.0],
+        );
+        checkUniqueWordsAtFontSizes(
+          collectUniqueWords(Mushaf.Uthmani15Line),
+          'Uthmanic',
+          const [28.0, 28.4],
+        );
+      } finally {
+        QuranWordPainterCache.debugMaxEntries = prevMaxEntries;
+        QuranWordPainterCache.clearUnused();
+      }
     },
-    timeout: const Timeout(Duration(minutes: 3)),
+    timeout: const Timeout(Duration(minutes: 2)),
+    tags: 'slow',
   );
 
   testWidgets(

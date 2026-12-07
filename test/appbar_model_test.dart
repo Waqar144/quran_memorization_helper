@@ -1,12 +1,10 @@
 // ignore_for_file: avoid_print
-import 'dart:io';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:quran_memorization_helper/models/appbar.dart';
 import 'package:quran_memorization_helper/models/ayat.dart';
-import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
-import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:quran_memorization_helper/models/settings.dart';
+
+import 'temp_path_provider.dart';
 
 void main() {
   ParaAyatModel model = ParaAyatModel();
@@ -21,9 +19,16 @@ void main() {
     resultPage = page;
   }
 
+  late TempPathProvider tempPath;
+
   setUpAll(() async {
-    PathProviderPlatform.instance = FakePath();
+    tempPath = TempPathProvider.install('appbar_model_test_');
     Settings.instance.mushaf = Mushaf.Indopak16Line;
+  });
+
+  tearDownAll(() {
+    model.timer?.cancel();
+    tempPath.dispose();
   });
 
   test("test appbar model", () async {
@@ -67,13 +72,4 @@ void main() {
 
     print("test appbar model Ok");
   });
-}
-
-class FakePath extends Fake
-    with MockPlatformInterfaceMixin
-    implements PathProviderPlatform {
-  @override
-  Future<String> getApplicationDocumentsPath() async {
-    return Directory.current.path;
-  }
 }

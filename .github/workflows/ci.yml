@@ -29,4 +29,4 @@ jobs:
       - name: 📦 Install dependencies
         run: flutter pub get
       - name: 📉 Run all app tests
-        run: flutter test --concurrency=1
+        run: flutter test --run-skipped

@@ -1,11 +1,7 @@
-import 'dart:io';
-
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
-import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:quran_memorization_helper/models/ayat.dart';
 import 'package:quran_memorization_helper/models/settings.dart';
 import 'package:quran_memorization_helper/quran_data/ayat.dart';
@@ -13,29 +9,18 @@ import 'package:quran_memorization_helper/quran_data/quran_text.dart';
 import 'package:quran_memorization_helper/tilawa/recitation.dart';
 import 'package:quran_memorization_helper/widgets/recitation_review_sheet.dart';
 
-class _TempPathProvider extends Fake
-    with MockPlatformInterfaceMixin
-    implements PathProviderPlatform {
-  final String dirPath;
-  _TempPathProvider(this.dirPath);
-
-  @override
-  Future<String?> getApplicationDocumentsPath() async => dirPath;
-}
+import 'temp_path_provider.dart';
 
 void main() {
-  late Directory tempDir;
+  late TempPathProvider tempPath;
 
   setUpAll(() {
-    tempDir = Directory.systemTemp.createTempSync('tilawa_review_test_');
-    PathProviderPlatform.instance = _TempPathProvider(tempDir.path);
+    tempPath = TempPathProvider.install('tilawa_review_test_');
     QuranText.instance.loadData(Mushaf.Indopak16Line);
   });
 
   tearDownAll(() {
-    if (tempDir.existsSync()) {
-      tempDir.deleteSync(recursive: true);
-    }
+    tempPath.dispose();
   });
 
   test('ParaAyatModel.merge cleanly merges interleaved new and existing ayahs', () {

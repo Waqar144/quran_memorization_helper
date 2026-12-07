@@ -2,13 +2,13 @@
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:path_provider/path_provider.dart';
-import 'package:plugin_platform_interface/plugin_platform_interface.dart';
-import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'dart:io';
 import 'dart:convert';
 
 import 'package:quran_memorization_helper/models/ayat.dart';
 import 'package:quran_memorization_helper/quran_data/ayat.dart';
+
+import 'temp_path_provider.dart';
 
 Future<String> getDocPath() async {
   Directory docs = await getApplicationDocumentsDirectory();
@@ -25,13 +25,13 @@ dynamic getDiskJson() async {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   ParaAyatModel model = ParaAyatModel();
+  late TempPathProvider tempPath;
 
   setUpAll(() async {
-    PathProviderPlatform.instance = FakePath();
+    tempPath = TempPathProvider.install('para_model_test_');
     Directory docs = await getApplicationDocumentsDirectory();
     File jsonFile = File("${docs.path}${Platform.pathSeparator}ayatsdb.json");
     await jsonFile.writeAsString(initData);
-    print("Created test db ${jsonFile.path}");
     await model.readJsonDB();
   });
 
@@ -104,27 +104,9 @@ void main() {
   });
 
   tearDownAll(() async {
-    Directory docs = await getApplicationDocumentsDirectory();
-    File jsonFile = File("${docs.path}${Platform.pathSeparator}ayatsdb.json");
-    File jsonBckFile = File(
-      "${docs.path}${Platform.pathSeparator}ayatsdb_bck.json",
-    );
-    await jsonFile.delete();
-    print("deleted test db file");
-    if (jsonBckFile.existsSync()) {
-      await jsonBckFile.delete();
-      print("deleted test db backup file");
-    }
+    model.timer?.cancel();
+    tempPath.dispose();
   });
-}
-
-class FakePath extends Fake
-    with MockPlatformInterfaceMixin
-    implements PathProviderPlatform {
-  @override
-  Future<String> getApplicationDocumentsPath() async {
-    return Directory.current.path;
-  }
 }
 
 String initData = '''
