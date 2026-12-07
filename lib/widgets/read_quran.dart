@@ -1550,7 +1550,6 @@ class _PageWidgetState extends State<PageWidget> {
 
     const divider = Divider(color: Colors.grey, height: 1);
     final baseFontSize = Settings.defaultTextFontSize();
-    final zoomFactor = Settings.instance.fixedLayoutFontSize / baseFontSize;
     final defaultTextStyle = _getQuranTextStyle(baseFontSize);
 
     final mushaf = Settings.instance.mushaf;
@@ -1606,7 +1605,6 @@ class _PageWidgetState extends State<PageWidget> {
         uniformScale = min(scaleY, targetFillWidth / refWidth);
       }
     }
-    final pageMaxScale = uniformScale * zoomFactor;
 
     List<Widget> widgets = [];
     const double innerPadding = 3;
@@ -1638,7 +1636,7 @@ class _PageWidgetState extends State<PageWidget> {
             lineHeight: rowHeight,
             centered: built.centered,
             allowScaleUp: true,
-            maxScale: pageMaxScale,
+            maxScale: uniformScale,
             onWordTapped: widget.onAyahTapped,
             onRukuTapped: _onRukuTapped,
           ),

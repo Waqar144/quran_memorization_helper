@@ -50,32 +50,6 @@ class Settings extends ChangeNotifier {
     persist();
   }
 
-  double _fixedLayoutFontSize = 25.0;
-  double get fixedLayoutFontSize => _fixedLayoutFontSize;
-
-  void changeFixedLayoutFont(int dir) {
-    if (dir > 0) {
-      if (_fixedLayoutFontSize > 48) {
-        return;
-      }
-      _fixedLayoutFontSize += 0.4;
-    } else {
-      if (_fixedLayoutFontSize < 12) {
-        return;
-      }
-      _fixedLayoutFontSize -= 0.4;
-    }
-
-    notifyListeners();
-    persist();
-  }
-
-  void resetFixedLayoutFont() {
-    _fixedLayoutFontSize = defaultTextFontSize();
-    notifyListeners();
-    persist();
-  }
-
   int get currentReadingPage => _currentReadingPage;
 
   ThemeMode get themeMode => _themeMode;
@@ -154,7 +128,6 @@ class Settings extends ChangeNotifier {
       'mushaf': _mushaf.index,
       'reflowMode': _reflowMode,
       'fontSize': _fontSize,
-      'fixedLayoutFontSize': _fixedLayoutFontSize,
       'enableMistakeDetection': _enableMistakeDetection,
     };
   }
@@ -172,14 +145,6 @@ class Settings extends ChangeNotifier {
     _fontSize = json["fontSize"] ?? _minFontSize;
     if (_fontSize < _minFontSize) {
       _fontSize = _minFontSize;
-    }
-
-    _fixedLayoutFontSize =
-        json["fixedLayoutFontSize"] ?? defaultTextFontSize();
-    if (_fixedLayoutFontSize < 12) {
-      _fixedLayoutFontSize = defaultTextFontSize();
-    } else if (_fixedLayoutFontSize > 48) {
-      _fixedLayoutFontSize = defaultTextFontSize();
     }
 
     if (currentReadingPara != null && oldCurrentReadingPage != null) {
