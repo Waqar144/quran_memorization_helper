@@ -14,6 +14,7 @@ import 'package:quran_memorization_helper/tilawa/recitation.dart';
 import 'package:quran_memorization_helper/widgets/go_to_surah_ayah_list_view.dart';
 import 'package:quran_memorization_helper/widgets/my_orientation_build.dart';
 import 'package:quran_memorization_helper/widgets/read_quran.dart';
+import 'package:quran_memorization_helper/widgets/recitation_review_sheet.dart';
 import 'package:quran_memorization_helper/widgets/search_dialog.dart';
 import 'package:quran_memorization_helper/widgets/surah_list_view.dart';
 import 'package:quran_memorization_helper/widgets/para_list_view.dart';
@@ -39,6 +40,7 @@ class MainPageState extends State<MainPage>
   late final Future<void> _initialLoadFuture;
   WordPos? _lastRecitedPos;
   String? _shownRecitationError;
+  bool _reviewSheetOpen = false;
 
   ParaAyatModel get model => _paraModel;
   Future<void> get initialLoadFuture => _initialLoadFuture;
@@ -56,6 +58,9 @@ class MainPageState extends State<MainPage>
       _onRecitationWordChanged,
     );
     Recitation.instance.errorListenable.addListener(_onRecitationError);
+    Recitation.instance.pendingReviewListenable.addListener(
+      _onPendingReviewChanged,
+    );
 
     WidgetsBinding.instance.addObserver(this);
     super.initState();
@@ -70,7 +75,10 @@ class MainPageState extends State<MainPage>
       _onRecitationWordChanged,
     );
     Recitation.instance.errorListenable.removeListener(_onRecitationError);
-    Recitation.instance.stop();
+    Recitation.instance.pendingReviewListenable.removeListener(
+      _onPendingReviewChanged,
+    );
+    Recitation.instance.stop(emitReview: false);
     _scrollController.dispose();
     _drawerTabController.dispose();
     _pageController.dispose();
@@ -92,6 +100,40 @@ class MainPageState extends State<MainPage>
     if (err != null && err != _shownRecitationError && mounted) {
       _shownRecitationError = err;
       showSnackBarMessage(context, error: true, "Recitation stopped: $err");
+    }
+  }
+
+  void _onPendingReviewChanged() {
+    _maybeShowPendingReview();
+  }
+
+  Future<void> _maybeShowPendingReview() async {
+    if (!mounted || _reviewSheetOpen) return;
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.paused) {
+      return;
+    }
+    final summary = Recitation.instance.consumePendingReview();
+    if (summary == null || summary.isEmpty) return;
+
+    _reviewSheetOpen = true;
+    try {
+      final selected = await showRecitationReviewSheet(
+        context,
+        summary: summary,
+        paraModel: _paraModel,
+      );
+      if (!mounted || selected == null || selected.isEmpty) return;
+      final wordCount = selected.fold<int>(
+        0,
+        (sum, a) => sum + a.markedWords.length,
+      );
+      _paraModel.merge(selected);
+      showSnackBarMessage(
+        context,
+        "Added $wordCount ${wordCount == 1 ? 'word' : 'words'} to marked ayahs",
+      );
+    } finally {
+      _reviewSheetOpen = false;
     }
   }
 
@@ -169,6 +211,8 @@ class MainPageState extends State<MainPage>
       page = Settings.instance.temporaryState.dualPage ? page * 2 : page;
 
       await Settings.instance.saveScrollPosition(page);
+    } else if (state == AppLifecycleState.resumed) {
+      _maybeShowPendingReview();
     }
   }
 

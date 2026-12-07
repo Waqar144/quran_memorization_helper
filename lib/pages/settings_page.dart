@@ -419,6 +419,19 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  Widget _mistakeDetectionTile() {
+    return SwitchListTile(
+      title: const Text("Detect recitation mistakes"),
+      subtitle: const Text(
+        "Highlight skipped or misrecited words in amber while reciting",
+      ),
+      value: Settings.instance.enableMistakeDetection,
+      onChanged: (bool newValue) {
+        Settings.instance.enableMistakeDetection = newValue;
+      },
+    );
+  }
+
   Widget _customTranslationTile() {
     return ListTile(
       title: const Text("Change Translation"),
@@ -544,6 +557,7 @@ class _SettingsPageState extends State<SettingsPage> {
           _createFontSizeTile(),
           _tapToShowTranslationTile(),
           _mutashabihaColoringTile(),
+          _mistakeDetectionTile(),
           _customTranslationTile(),
           _createBackupWidget(),
           _restoreBackupWidget(),

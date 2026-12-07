@@ -279,6 +279,11 @@ class WordFollower {
   /// Observed phonemes so far, as token ids (word boundaries and `foreign` dropped).
   final List<int> _obs = [];
 
+  /// Start index in `_obs` of the current contiguous recitation segment
+  /// (advanced on initial lock and on backtrack so stale pre-backtrack audio
+  /// cannot contaminate forward alignment costs).
+  int _obsSegmentStart = 0;
+
   bool _locked = false;
   bool get locked => _locked;
 
@@ -289,12 +294,27 @@ class WordFollower {
   /// Words recited so far (not basmala), keyed by [wordKey].
   final Set<int> revealed = {};
 
-  /// Words revealed because the reciter got stuck before them (shown in red), keyed by [wordKey].
+  /// Words revealed manually via the Hint button, keyed by [wordKey].
   final Set<int> hinted = {};
 
-  /// Phonemes heard since the position last moved; a hint is given once per position.
+  /// Words automatically detected as recitation mistakes (when
+  /// [enableMistakeDetection] is true), keyed by [wordKey].
+  final Set<int> mistakes = {};
+
+  /// Phonemes heard since the position last moved; a stall mistake is flagged
+  /// at most once per stall position.
   int _sinceMove = 0;
-  bool _hintGiven = false;
+  bool _mistakeGivenAtPos = false;
+  int? _lastStallMistakeKey;
+  int _lastStallObsLen = 0;
+
+  /// Recently passed words awaiting ~1–2 words of forward lookahead before
+  /// local verification (to detect skipped/substituted words).
+  final List<_PendingWord> _pendingVerify = [];
+
+  /// Words already verified clean in this session (avoids redundant checks on
+  /// natural Hifz backtracking).
+  final Set<int> _verifiedClean = {};
 
   /// Distinct word advances observed since locking; if a fresh lock stalls
   /// immediately before reaching [_minConfirmedWords], it auto-unlocks.
@@ -319,16 +339,26 @@ class WordFollower {
   static const int _searchTail = 40;
   static const double _accept = 0.45;
 
-  // Jumps (back up to 2 ayahs, forward over 1 ayah) are recognised from the most recent phonemes only.
-  static const int _jumpTail = 14;
-  static const double _jumpAccept = 0.3;
+  // A wrong continuation / stall: this many fresh phonemes heard without moving
+  // (after backtrack/restart checks fail) flags the stalled word as a mistake.
+  static const int _stuckAfter = 8;
 
-  // A wrong recitation: this many phonemes heard without moving reveals the next word.
-  static const int _stuckAfter = 10;
+  // Natural Hifz backtracking / ayah restart detection: align ONLY the fresh
+  // phonemes heard since stalling against earlier reference positions so
+  // repeated phrases within an ayah (e.g. `وَلَا أَقُولُ` in 11:31) plus an
+  // inserted word can never trigger a false jump back to an earlier occurrence.
+  static const int _backtrackMinPhonemes = 8;
+  static const int _backtrackMaxTail = 14;
+  static const double _backtrackShortAccept = 0.12; // 8–9 fresh phonemes
+  static const double _backtrackAccept = 0.18; // >= 10 fresh phonemes
+
+  // Lookahead verification of recently passed words (~1 word ahead for skips).
+  static const int _verifyLookahead = 5;
+  static const int _maxVerifyGapWords = 4;
 
   // Auto-unlock if a fresh lock stalls before seeing this many clean word advances.
-  static const int _minConfirmedWords = 3;
-  static const double _confirmMoveCost = 0.22;
+  static const int _minConfirmedWords = 2;
+  static const double _confirmMoveCost = 0.38;
   static const int _freshLockStuckAfter = 14;
 
   // Initial search parameters:
@@ -348,11 +378,18 @@ class WordFollower {
 
   // Flat typed lookup tables (zero Set/Map hash lookups in _align inner loop).
   final Uint8List _isShortVowel = Uint8List(_base);
+  final Uint8List _isVowel = Uint8List(_base);
   final Float64List _subTable = Float64List(_base * _base);
 
   // Reusable DP rows (grown only when window width exceeds capacity; zero per-step allocs).
   Float64List _prevRow = Float64List(512);
   Float64List _curRow = Float64List(512);
+
+  // Reusable local backtrace buffers for lookahead mistake verification.
+  Float64List _btPrev = Float64List(128);
+  Float64List _btCur = Float64List(128);
+  Uint8List _btDir = Uint8List(48 * 128);
+  Uint8List _skipRefBuf = Uint8List(128);
 
   WordFollower(
     this.ref,
@@ -367,6 +404,13 @@ class WordFollower {
       final idx = tokens.indexOf(v);
       if (idx >= 0 && idx + 1 < _base) {
         _isShortVowel[idx + 1] = 1;
+        _isVowel[idx + 1] = 1;
+      }
+    }
+    for (final v in const ['A', 'I', 'U']) {
+      final idx = tokens.indexOf(v);
+      if (idx >= 0 && idx + 1 < _base) {
+        _isVowel[idx + 1] = 1;
       }
     }
     _subTable.fillRange(0, _subTable.length, 1.0);
@@ -396,33 +440,92 @@ class WordFollower {
       return _locked;
     }
 
-    final hStart = math.max(0, _obs.length - _tail);
+    final hStart = math.max(_obsSegmentStart, _obs.length - _tail);
     final hLen = _obs.length - hStart;
     final ayah = ref.ayahOf[_pos - 1];
-    final lo = ref.ayahStart[math.max(0, ayah - 2)];
-    final hi = ref.ayahStart[math.min(ref.ayahStart.length - 1, ayah + 3)];
-
-    final (end, cost, _) = _alignWithRunnerUp(_obs, hStart, hLen, lo, hi, _pos);
-    lastCost = cost / hLen;
-    if (end > 0 && end != _pos && lastCost <= _accept) {
-      return _moveTo(end, from: _pos);
+    int lo = ref.ayahStart[math.max(0, ayah - 2)];
+    while (lo < _pos && ref.isBasmala[lo] == 1) {
+      lo++;
     }
-    // Maybe a jump (backtrack to repeat words/ayah or catch up): only the latest phonemes.
-    final jStart = math.max(hStart, _obs.length - _jumpTail);
-    final jLen = _obs.length - jStart;
-    final (jEnd, jCost, _) = _alignWithRunnerUp(
+    final hi = _forwardWindowEnd(_pos);
+
+    final (end, cost, _) = _alignWithRunnerUp(
       _obs,
-      jStart,
-      jLen,
+      hStart,
+      hLen,
       lo,
       hi,
       _pos,
+      maxStartRef: _pos,
+      minEndRef: _pos,
     );
-    if (jEnd > 0 && jEnd != _pos && jCost / jLen <= _jumpAccept) {
-      return _moveTo(jEnd, from: math.max(lo, jEnd - jLen));
+    lastCost = cost / hLen;
+    if (end > _pos && lastCost <= _accept) {
+      bool acceptMove = true;
+      double moveRecentCost = lastCost;
+      // Guard against `_tail` creeping forward on wrong/unrelated speech while
+      // the older prefix of the 28-phoneme window still matches cleanly.
+      if (hLen >= 6) {
+        const recentLen = 6;
+        final rStart = _obs.length - recentLen;
+        final rLo = math.max(lo, _pos - 6);
+        final rHi = math.min(hi, end + 4);
+        if (rHi > rLo) {
+          final (_, rCost, _) = _alignWithRunnerUp(
+            _obs,
+            rStart,
+            recentLen,
+            rLo,
+            rHi,
+            end,
+          );
+          moveRecentCost = rCost / recentLen;
+          if (moveRecentCost > 0.38) {
+            acceptMove = false;
+          }
+        }
+      }
+      if (acceptMove) {
+        return _moveTo(
+          end,
+          from: _pos,
+          moveCost: moveRecentCost,
+        );
+      }
     }
 
     _sinceMove += phonemes.length;
+
+    // Tolerate natural Hifz backtracking / restarting an ayah: align ONLY the
+    // fresh phonemes heard since stalling (`_sinceMove`) against earlier
+    // positions `[lo, _pos)` so previously matched forward phonemes (such as a
+    // repeated phrase in the same ayah) can never trigger a false loop back.
+    if (_sinceMove >= _backtrackMinPhonemes && _pos > lo) {
+      final bLen = math.min(_sinceMove, _backtrackMaxTail);
+      final bStart = _obs.length - bLen;
+      final (bEnd, bCost, _) = _alignWithRunnerUp(
+        _obs,
+        bStart,
+        bLen,
+        lo,
+        _pos,
+        _pos,
+      );
+      final maxNormCost =
+          bLen >= 10 ? _backtrackAccept : _backtrackShortAccept;
+      if (bEnd > 0 &&
+          bEnd < _pos &&
+          ref.isBasmala[bEnd - 1] == 0 &&
+          bCost / bLen <= maxNormCost) {
+        return _moveTo(
+          bEnd,
+          from: math.max(lo, bEnd - bLen),
+          isBacktrack: true,
+          segmentObsLen: bLen,
+        );
+      }
+    }
+
     // Safeguard: if a brand-new lock immediately stalls without advancing,
     // assume the initial lock was wrong and return to searching.
     if (_postLockWordMoves < _minConfirmedWords &&
@@ -430,16 +533,53 @@ class WordFollower {
       _unlock();
       return true;
     }
-    if (enableMistakeDetection && _sinceMove >= _stuckAfter && !_hintGiven) {
-      _hintGiven = true;
-      final next = _nextWord();
-      if (next != null) {
-        final k = wordKey(next.ayah, next.word);
-        hinted.add(k);
-        revealed.add(k);
-        lastChangedKeys.add(k);
-        return true;
+    if (enableMistakeDetection &&
+        _postLockWordMoves >= _minConfirmedWords &&
+        _sinceMove >= _stuckAfter &&
+        !_mistakeGivenAtPos) {
+      _mistakeGivenAtPos = true;
+      bool anyFlagged = false;
+      // Verify any earlier unverified words in `_pendingVerify` (e.g. a wrong
+      // final word of the previous ayah right before stalling on a wrong next
+      // ayah) against the pre-stall observation.
+      final preStallEnd = _obs.length - _sinceMove;
+      for (int idx = 0; idx + 1 < _pendingVerify.length; idx++) {
+        final pw = _pendingVerify[idx];
+        if (mistakes.contains(pw.key) ||
+            hinted.contains(pw.key) ||
+            _verifiedClean.contains(pw.key)) {
+          continue;
+        }
+        if (_isWordMistake(
+          pw.start,
+          pw.end,
+          _pos,
+          obsEnd: preStallEnd,
+          minRightContext: 2,
+        )) {
+          if (mistakes.add(pw.key)) {
+            lastChangedKeys.add(pw.key);
+            anyFlagged = true;
+          }
+          if (revealed.add(pw.key)) {
+            lastChangedKeys.add(pw.key);
+          }
+        }
       }
+      final stalled = _stalledWord();
+      if (stalled != null) {
+        final k = wordKey(stalled.ayah, stalled.word);
+        if (mistakes.add(k)) {
+          lastChangedKeys.add(k);
+          _lastStallMistakeKey = k;
+          _lastStallObsLen = _obs.length;
+          anyFlagged = true;
+        }
+        if (revealed.add(k)) {
+          lastChangedKeys.add(k);
+        }
+      }
+      if (anyFlagged) return true;
     }
     return false;
   }
@@ -450,8 +590,13 @@ class WordFollower {
     current = null;
     revealed.clear();
     hinted.clear();
+    mistakes.clear();
+    _pendingVerify.clear();
+    _verifiedClean.clear();
     _sinceMove = 0;
-    _hintGiven = false;
+    _mistakeGivenAtPos = false;
+    _lastStallMistakeKey = null;
+    _lastStallObsLen = 0;
     _postLockWordMoves = 0;
     _clearPending();
     // Retain only the freshest phonemes so the stale wrong prefix doesn't
@@ -459,6 +604,54 @@ class WordFollower {
     if (_obs.length > _minLocalSearch) {
       _obs.removeRange(0, _obs.length - _minLocalSearch);
     }
+    _obsSegmentStart = 0;
+  }
+
+  /// Upper bound (exclusive) in `ref.ph` for forward alignment from `pos`.
+  ///
+  /// Strictly forbids skipping an entire ayah (`<= ayahStart[curAyah + 2]`) and
+  /// limits forward reach to the remainder of the current word plus the next 2
+  /// non-basmala words (or 3 if the 2nd word is very short, < 6 phonemes),
+  /// allowing crossing at most 1 wrong/skipped word while preventing jumps down
+  /// the page.
+  int _forwardWindowEnd(int pos) {
+    if (pos >= ref.length) return ref.length;
+    final curAyah = ref.ayahOf[pos - 1];
+    final ayahCeiling =
+        ref.ayahStart[math.min(ref.ayahStart.length - 1, curAyah + 2)];
+
+    int i = pos;
+    // Finish remainder of the current word if `pos` is mid-word.
+    final curW = ref.wordOf[pos - 1];
+    final curB = ref.isBasmala[pos - 1];
+    while (i < ayahCeiling &&
+        ref.ayahOf[i] == curAyah &&
+        ref.wordOf[i] == curW &&
+        ref.isBasmala[i] == curB) {
+      i++;
+    }
+
+    int wordsAdded = 0;
+    while (i < ayahCeiling) {
+      // Skip optional basmala between surahs without counting it as a word.
+      if (ref.isBasmala[i] == 1) {
+        i++;
+        continue;
+      }
+      final a = ref.ayahOf[i];
+      final w = ref.wordOf[i];
+      while (i < ayahCeiling &&
+          ref.isBasmala[i] == 0 &&
+          ref.ayahOf[i] == a &&
+          ref.wordOf[i] == w) {
+        i++;
+      }
+      wordsAdded++;
+      if (wordsAdded >= 3) {
+        break;
+      }
+    }
+    return i;
   }
 
   void _clearPending() {
@@ -470,13 +663,25 @@ class WordFollower {
 
   /// Moves to `end`, revealing the words matched in `[from, end)`.
   ///
-  /// Returns `true` only when the visible word position or revealed set changed
-  /// (intra-word phoneme movement does not trigger UI rebuilds).
-  bool _moveTo(int end, {required int from, bool isInitialLock = false}) {
+  /// Returns `true` only when the visible word position, revealed set, hinted
+  /// set, or mistakes set changed (intra-word phoneme movement does not trigger
+  /// UI rebuilds).
+  bool _moveTo(
+    int end, {
+    required int from,
+    bool isInitialLock = false,
+    bool isBacktrack = false,
+    int? segmentObsLen,
+    double moveCost = 0.0,
+  }) {
+    final prevPos = _pos;
     final phonemeMoved = end != _pos;
     if (phonemeMoved) {
       _sinceMove = 0;
-      _hintGiven = false;
+      _mistakeGivenAtPos = false;
+    }
+    if (segmentObsLen != null) {
+      _obsSegmentStart = math.max(0, _obs.length - segmentObsLen);
     }
     _pos = end;
     final prevCurrent = current;
@@ -485,10 +690,24 @@ class WordFollower {
     final wordChanged = nextCurrent != prevCurrent;
     if (wordChanged) {
       if (!isInitialLock &&
+          !isBacktrack &&
           prevCurrent != null &&
-          !nextCurrent.basmala &&
+          end > prevPos &&
           lastCost <= _confirmMoveCost) {
-        _postLockWordMoves++;
+        // Count every distinct non-basmala word entered in `[prevPos, end)` so
+        // a fast chunk crossing two short words (e.g. `هuمu|ل`) increments by 2.
+        int prevA = prevCurrent.basmala ? -1 : prevCurrent.ayah;
+        int prevW = prevCurrent.basmala ? -1 : prevCurrent.word;
+        for (int i = prevPos; i < end; i++) {
+          if (ref.isBasmala[i] == 1) continue;
+          final a = ref.ayahOf[i];
+          final w = ref.wordOf[i];
+          if (a != prevA || w != prevW) {
+            _postLockWordMoves++;
+            prevA = a;
+            prevW = w;
+          }
+        }
       }
       if (prevCurrent != null && !prevCurrent.basmala) {
         lastChangedKeys.add(wordKey(prevCurrent.ayah, prevCurrent.word));
@@ -496,6 +715,16 @@ class WordFollower {
       if (!nextCurrent.basmala) {
         lastChangedKeys.add(wordKey(nextCurrent.ayah, nextCurrent.word));
       }
+    }
+    if (isBacktrack &&
+        _lastStallMistakeKey != null &&
+        (_obs.length - _lastStallObsLen) <= 10) {
+      // A clean Hifz restart arrived right after a stall flag — retract it.
+      final retracted = _lastStallMistakeKey!;
+      if (mistakes.remove(retracted)) {
+        lastChangedKeys.add(retracted);
+      }
+      _lastStallMistakeKey = null;
     }
     for (int i = math.max(0, from); i < end; i++) {
       if (ref.isBasmala[i] == 0) {
@@ -505,7 +734,591 @@ class WordFollower {
         }
       }
     }
+    if (isBacktrack || isInitialLock) {
+      _pendingVerify.clear();
+    } else if (enableMistakeDetection &&
+        end > prevPos &&
+        _postLockWordMoves >= _minConfirmedWords) {
+      _enqueueAndVerifyPassedWords(prevPos, end, from: from, moveCost: moveCost);
+    }
     return lastChangedKeys.isNotEmpty;
+  }
+
+  /// Tracks words newly finished in `(prevPos, end]` and runs local lookahead
+  /// verification once the reciter is ~1–2 words (`_verifyLookahead` phonemes)
+  /// past each word, flagging skipped or substituted words in [mistakes].
+  ///
+  /// When a single forward jump skips more than [_maxVerifyGapWords] words
+  /// (e.g. accidentally skipping an entire ayah or a large phrase mid-ayah),
+  /// flags the first skipped word of each skipped ayah rather than spamming
+  /// every individual word in the gap.
+  void _enqueueAndVerifyPassedWords(
+    int prevPos,
+    int end, {
+    required int from,
+    required double moveCost,
+  }) {
+    final passed = <_PendingWord>[];
+    int i = math.max(0, prevPos - 1);
+    // Walk back to the start of the word containing `prevPos - 1`.
+    int wStart = i;
+    final startAyah = ref.ayahOf[i];
+    final startWord = ref.wordOf[i];
+    final startBasmala = ref.isBasmala[i];
+    while (wStart > 0 &&
+        ref.ayahOf[wStart - 1] == startAyah &&
+        ref.wordOf[wStart - 1] == startWord &&
+        ref.isBasmala[wStart - 1] == startBasmala) {
+      wStart--;
+    }
+
+    while (wStart < end) {
+      final a = ref.ayahOf[wStart];
+      final w = ref.wordOf[wStart];
+      final b = ref.isBasmala[wStart];
+      int wEnd = wStart + 1;
+      while (wEnd < ref.length &&
+          ref.ayahOf[wEnd] == a &&
+          ref.wordOf[wEnd] == w &&
+          ref.isBasmala[wEnd] == b) {
+        wEnd++;
+      }
+      if (wEnd > end) break;
+      if (wEnd > prevPos && b == 0) {
+        passed.add(_PendingWord(wStart, wEnd, wordKey(a, w), moveCost));
+      }
+      wStart = wEnd;
+    }
+
+    if (passed.length > _maxVerifyGapWords) {
+      _pendingVerify.clear();
+      return;
+    }
+
+    for (final pw in passed) {
+      if (_verifiedClean.contains(pw.key) ||
+          mistakes.contains(pw.key) ||
+          hinted.contains(pw.key)) {
+        continue;
+      }
+      // Immediate substitution check as soon as a word finishes (zero delay!),
+      // without waiting for `_verifyLookahead` phonemes of the next word.
+      if (_isWordMistake(
+        pw.start,
+        pw.end,
+        end,
+        minRightContext: 0,
+        allowSkipHypothesis: false,
+      )) {
+        if (mistakes.add(pw.key)) {
+          lastChangedKeys.add(pw.key);
+        }
+        if (revealed.add(pw.key)) {
+          lastChangedKeys.add(pw.key);
+        }
+        continue;
+      }
+      if (!_pendingVerify.any((e) => e.key == pw.key)) {
+        _pendingVerify.add(pw);
+      }
+    }
+
+    // Also check the current word immediately if `_pos` just finished all of
+    // its core phonemes (`remCore == 0`, e.g. final word of an ayah where only
+    // an optional short vowel remains or `_pos == curEnd`).
+    final cur = current;
+    if (cur != null && !cur.basmala && end > 0 && end <= ref.length) {
+      final ck = wordKey(cur.ayah, cur.word);
+      if (!mistakes.contains(ck) &&
+          !hinted.contains(ck) &&
+          !_verifiedClean.contains(ck)) {
+        int curStart = end - 1;
+        while (curStart > 0 &&
+            ref.isBasmala[curStart - 1] == 0 &&
+            ref.ayahOf[curStart - 1] == cur.ayah &&
+            ref.wordOf[curStart - 1] == cur.word) {
+          curStart--;
+        }
+        int curEnd = end;
+        while (curEnd < ref.length &&
+            ref.isBasmala[curEnd] == 0 &&
+            ref.ayahOf[curEnd] == cur.ayah &&
+            ref.wordOf[curEnd] == cur.word) {
+          curEnd++;
+        }
+        int remCore = 0;
+        for (int k = end; k < curEnd; k++) {
+          if (_isShortVowel[ref.ph[k]] == 0) remCore++;
+        }
+        if (remCore == 0 &&
+            _isWordMistake(
+              curStart,
+              curEnd,
+              end,
+              minRightContext: 0,
+              allowSkipHypothesis: false,
+            )) {
+          if (mistakes.add(ck)) {
+            lastChangedKeys.add(ck);
+          }
+          if (revealed.add(ck)) {
+            lastChangedKeys.add(ck);
+          }
+        }
+      }
+    }
+
+    while (_pendingVerify.isNotEmpty &&
+        end - _pendingVerify.first.end >= _verifyLookahead) {
+      final pw = _pendingVerify.removeAt(0);
+      if (mistakes.contains(pw.key) || hinted.contains(pw.key)) continue;
+      if (_isWordMistake(pw.start, pw.end, end)) {
+        if (mistakes.add(pw.key)) {
+          lastChangedKeys.add(pw.key);
+        }
+        if (revealed.add(pw.key)) {
+          lastChangedKeys.add(pw.key);
+        }
+      } else {
+        _verifiedClean.add(pw.key);
+      }
+    }
+  }
+
+  /// Verifies any remaining words in `_pendingVerify` AND (if finished) the
+  /// current word when the reciter pauses (e.g. at the end of an ayah) or when
+  /// the session stops. Returns `true` if any new mistake was flagged (updating
+  /// [lastChangedKeys] so the UI updates immediately).
+  bool verifyAtPause() {
+    lastChangedKeys.clear();
+    if (!enableMistakeDetection ||
+        !_locked ||
+        _postLockWordMoves < _minConfirmedWords) {
+      return false;
+    }
+    bool flagged = false;
+    // 1. Check any older words waiting in `_pendingVerify` that already have
+    //    at least 2 phonemes of right context.
+    while (_pendingVerify.isNotEmpty) {
+      final pw = _pendingVerify.first;
+      if (_pos - pw.end < 2) break;
+      _pendingVerify.removeAt(0);
+      if (mistakes.contains(pw.key) ||
+          hinted.contains(pw.key) ||
+          _verifiedClean.contains(pw.key)) {
+        continue;
+      }
+      if (_isWordMistake(pw.start, pw.end, _pos, minRightContext: 2)) {
+        if (mistakes.add(pw.key)) {
+          lastChangedKeys.add(pw.key);
+          flagged = true;
+        }
+        if (revealed.add(pw.key)) {
+          lastChangedKeys.add(pw.key);
+        }
+      } else {
+        _verifiedClean.add(pw.key);
+      }
+    }
+
+    // 2. Check the current word itself if the reciter has finished all of its
+    //    core phonemes (`remCore == 0`, so mid-word pauses / long madds are
+    //    never false-flagged). Only substitution checks run (never skip check).
+    final cur = current;
+    if (cur != null && !cur.basmala && _pos > 0 && _pos <= ref.length) {
+      final a = cur.ayah;
+      final w = cur.word;
+      final k = wordKey(a, w);
+      if (!mistakes.contains(k) &&
+          !hinted.contains(k) &&
+          !_verifiedClean.contains(k)) {
+        int curStart = _pos - 1;
+        while (curStart > 0 &&
+            ref.isBasmala[curStart - 1] == 0 &&
+            ref.ayahOf[curStart - 1] == a &&
+            ref.wordOf[curStart - 1] == w) {
+          curStart--;
+        }
+        int curEnd = _pos;
+        while (curEnd < ref.length &&
+            ref.isBasmala[curEnd] == 0 &&
+            ref.ayahOf[curEnd] == a &&
+            ref.wordOf[curEnd] == w) {
+          curEnd++;
+        }
+        int remCore = 0;
+        for (int idx = _pos; idx < curEnd; idx++) {
+          if (_isShortVowel[ref.ph[idx]] == 0) remCore++;
+        }
+        if (remCore == 0 &&
+            _isWordMistake(
+              curStart,
+              curEnd,
+              _pos,
+              minRightContext: 0,
+              allowSkipHypothesis: false,
+            )) {
+          if (mistakes.add(k)) {
+            lastChangedKeys.add(k);
+            flagged = true;
+          }
+          if (revealed.add(k)) {
+            lastChangedKeys.add(k);
+          }
+        }
+      }
+    }
+    return flagged;
+  }
+
+  /// Verifies any remaining words in `_pendingVerify` and the finished current
+  /// word when a session stops.
+  void flushPendingVerification() {
+    verifyAtPause();
+  }
+
+  /// Verifies whether word `ref[ws..we)` was skipped or substituted using a
+  /// bracketed local DP backtrace + skip-hypothesis comparison against the
+  /// recent observation tail.
+  bool _isWordMistake(
+    int ws,
+    int we,
+    int refEnd, {
+    int? obsEnd,
+    int minRightContext = 4,
+    bool allowSkipHypothesis = true,
+  }) {
+    final wLen = we - ws;
+    if (wLen <= 0) return false;
+    final refPh = ref.ph;
+    final isShort = _isShortVowel;
+    final isVowel = _isVowel;
+    double wDelMax = 0.0;
+    int consTotal = 0;
+    int coreTotal = 0;
+    for (int k = ws; k < we; k++) {
+      final r = refPh[k];
+      wDelMax += isShort[r] != 0 ? 0.5 : 1.0;
+      if (isVowel[r] == 0) consTotal++;
+      if (isShort[r] == 0) coreTotal++;
+    }
+    if (wDelMax < 2.0) return false;
+
+    final ctxLo = math.max(0, ws - 24);
+    final ctxHi = math.min(ref.length, math.min(refEnd, we + 18));
+    if (minRightContext > 0) {
+      if (ctxHi < we + minRightContext || ws <= ctxLo) return false;
+    } else {
+      if (ctxHi <= ws || ws <= ctxLo) return false;
+    }
+
+    final effectiveObsEnd = (obsEnd ?? _obs.length).clamp(0, _obs.length);
+    final availObs = effectiveObsEnd - _obsSegmentStart;
+    if (availObs < 4) return false;
+    final m = ctxHi - ctxLo;
+    final n = math.min(availObs, (ctxHi - ws) + 12).clamp(1, 44);
+    final obsStart = effectiveObsEnd - n;
+
+    final stride = m + 1;
+    if (_btPrev.length < stride) {
+      _btPrev = Float64List(stride * 2);
+      _btCur = Float64List(stride * 2);
+    }
+    final dirNeeded = (n + 1) * stride;
+    if (_btDir.length < dirNeeded) {
+      _btDir = Uint8List(dirNeeded * 2);
+    }
+
+    var prev = _btPrev;
+    var cur = _btCur;
+    final dir = _btDir;
+    final refBasmala = ref.isBasmala;
+    final subTable = _subTable;
+
+    prev.fillRange(0, stride, 0.0); // free start in reference context
+    for (int i = 1; i <= n; i++) {
+      final rowOff = i * stride;
+      final subRow = _obs[obsStart + i - 1] * _base;
+      cur[0] = i.toDouble();
+      dir[rowOff] = 2; // insertion
+      double prevLeft = i.toDouble();
+      double prevDiag = prev[0];
+      for (int j = 1; j <= m; j++) {
+        final k = ctxLo + j - 1;
+        final r = refPh[k];
+        final del =
+            refBasmala[k] == 1
+                ? 0.02
+                : isShort[r] != 0
+                ? 0.5
+                : 1.0;
+        final cDiag = prevDiag + subTable[subRow + r];
+        final upVal = prev[j];
+        final cUp = upVal + 1.0;
+        final cLeft = prevLeft + del;
+        double best;
+        int d;
+        if (cDiag <= cUp && cDiag <= cLeft) {
+          best = cDiag;
+          d = 1;
+        } else if (cUp <= cLeft) {
+          best = cUp;
+          d = 2;
+        } else {
+          best = cLeft;
+          d = 3;
+        }
+        cur[j] = best;
+        dir[rowOff + j] = d;
+        prevLeft = best;
+        prevDiag = upVal;
+      }
+      final t = prev;
+      prev = cur;
+      cur = t;
+    }
+    _btPrev = prev;
+    _btCur = cur;
+
+    int bestJ = 1;
+    double fullBest = prev[1];
+    for (int j = 2; j <= m; j++) {
+      final c = prev[j];
+      if (c < fullBest - 1e-9 || (c < fullBest + 1e-9 && j > bestJ)) {
+        fullBest = c;
+        bestJ = j;
+      }
+    }
+
+    final alignedEnd = ctxLo + bestJ;
+    if (minRightContext > 0 && alignedEnd < we + minRightContext) return false;
+    if (minRightContext == 0 && alignedEnd < ctxHi - 1) return false;
+
+    // Locate the immediately following non-basmala word `[nextWs, nextWe)` inside
+    // `[we, ctxHi)` so we can distinguish an extraneous word inserted between
+    // two clean words from bleed-over of a substituted/longer next word.
+    int nextWs = we;
+    while (nextWs < ctxHi && refBasmala[nextWs] == 1) {
+      nextWs++;
+    }
+    int nextWe = nextWs;
+    if (nextWs < ctxHi) {
+      final na = ref.ayahOf[nextWs];
+      final nw = ref.wordOf[nextWs];
+      while (nextWe < ctxHi &&
+          refBasmala[nextWe] == 0 &&
+          ref.ayahOf[nextWe] == na &&
+          ref.wordOf[nextWe] == nw) {
+        nextWe++;
+      }
+    }
+
+    // Backtrace to measure cost, matched phonemes, consonant errors, and core
+    // (consonant + long vowel) errors specifically within `[ws, we)`, plus
+    // right-boundary insertions and match quality of the following word.
+    double wCost = 0.0;
+    double subOrInsCost = 0.0;
+    int boundIns = 0;
+    int rightBoundIns = 0;
+    int rightBoundCons = 0;
+    int wordIns = 0;
+    int wordInsCons = 0;
+    int wExact = 0;
+    int wNear = 0;
+    int consMatched = 0;
+    int consErr = 0;
+    int coreErr = 0;
+    int nextConsMatched = 0;
+    int nextConsErr = 0;
+    int nextWordMatched = 0;
+    int bi = n;
+    int bj = bestJ;
+    while (bi > 0) {
+      final d = dir[bi * stride + bj];
+      if (d == 1) {
+        final rk = ctxLo + bj - 1;
+        final r = refPh[rk];
+        final sc = subTable[_obs[obsStart + bi - 1] * _base + r];
+        if (rk >= ws && rk < we) {
+          wCost += sc;
+          if (sc == 0.0) {
+            wExact++;
+            if (isVowel[r] == 0) consMatched++;
+          } else if (sc < 0.5) {
+            wNear++;
+          } else {
+            subOrInsCost += sc;
+            if (isVowel[r] == 0) consErr++;
+            if (isShort[r] == 0) coreErr++;
+          }
+        } else if (rk >= nextWs && rk < nextWe) {
+          if (sc == 0.0) {
+            nextWordMatched++;
+            if (isVowel[r] == 0) nextConsMatched++;
+          } else if (sc >= 0.5 && isVowel[r] == 0) {
+            nextConsErr++;
+          }
+        }
+        bi--;
+        bj--;
+      } else if (d == 2) {
+        final posRef = ctxLo + bj;
+        final o = _obs[obsStart + bi - 1];
+        if (posRef > ws && posRef < we) {
+          wCost += 1.0;
+          subOrInsCost += 1.0;
+          wordIns++;
+          if (isVowel[o] == 0) {
+            consErr++;
+            wordInsCons++;
+          }
+          if (isShort[o] == 0) coreErr++;
+        } else if (posRef == ws || posRef == we) {
+          boundIns++;
+          if (posRef == we) {
+            rightBoundIns++;
+            if (isVowel[o] == 0) rightBoundCons++;
+          }
+        } else if (posRef > nextWs && posRef < nextWe) {
+          if (isVowel[o] == 0) nextConsErr++;
+        }
+        bi--;
+      } else {
+        final rk = ctxLo + bj - 1;
+        final r = refPh[rk];
+        if (rk >= ws && rk < we) {
+          wCost += isShort[r] != 0 ? 0.5 : 1.0;
+          if (isVowel[r] == 0) consErr++;
+          if (isShort[r] == 0) coreErr++;
+        } else if (rk >= nextWs && rk < nextWe) {
+          if (isVowel[r] == 0) nextConsErr++;
+        }
+        bj--;
+      }
+    }
+
+    final alignedStart = ctxLo + bj;
+    // Word must be bracketed on the left too so truncated windows never false-flag.
+    if (alignedStart > ws) return false;
+
+    // Extraneous word inserted right after this word (before a cleanly-recited
+    // next word), e.g. Hud 11:31 `وَلَا أَقُولُ [لَكُمْ] إِنِّي`: flag the word
+    // before the extra word. Requiring the following word to match cleanly
+    // ensures a substituted/longer next word never bleeds backward to blame W.
+    final isExtraWordAfter =
+        minRightContext > 0 &&
+        nextConsErr == 0 &&
+        (nextConsMatched >= 1 || nextWordMatched >= 2) &&
+        ((rightBoundIns >= 4 && rightBoundCons >= 2) ||
+            (consMatched == consTotal &&
+                (wordIns + rightBoundIns) >= 4 &&
+                (wordInsCons + rightBoundCons) >= 2));
+    if (isExtraWordAfter) return true;
+
+    final matchRatio = (wExact + 0.5 * wNear) / wLen;
+    final consMatchRate = consTotal > 0 ? consMatched / consTotal : 1.0;
+    final consErrRate = consTotal > 0 ? consErr / consTotal : 0.0;
+    // Only count word-boundary insertions when the word itself already has
+    // internal consonant errors, so a neighboring wrong word cannot bleed into
+    // a clean word and cause an off-by-1 false positive.
+    final effBoundIns = consErr > 0 ? 0.5 * boundIns : 0.0;
+    final errWithBound = (wCost + effBoundIns) / wDelMax;
+    // Require >= 2.0 spoken mismatch (substitutions/insertions) to call a word
+    // substituted, so fast-Hadr CTC tail compression (e.g. `مَثَلُ` -> `فa`,
+    // which has <= 1.0 sub cost + deleted tail) is never false-flagged.
+    final hasSpokenMismatch = (subOrInsCost + effBoundIns) >= 2.0;
+
+    // Morphological / same-root mutashabiha substitution on longer words
+    // (e.g. الْأَخْسَرُونَ -> الْخَاسِرُونَ or الْعَالَمِينَ -> الظَّالِمِينَ):
+    // shares the 3-letter root but differs by >= 2 core letters (consonants or
+    // long vowels A/I/U) with >= 3.0 total error and >= 2.0 spoken sub/ins cost.
+    final isMorphSub =
+        coreTotal >= 5 &&
+        wCost >= 3.0 &&
+        errWithBound >= 0.40 &&
+        subOrInsCost >= 2.0 &&
+        coreErr >= 2;
+    if (isMorphSub) return true;
+
+    // Fast path: clearly well-matched word doesn't need skip-hypothesis DP.
+    if (consErrRate < 0.45 && matchRatio > 0.40) return false;
+
+    final isSub =
+        wDelMax >= 2.5 &&
+        consTotal >= 2 &&
+        consErrRate >= 0.50 &&
+        consMatchRate <= 0.70 &&
+        hasSpokenMismatch &&
+        (errWithBound >= 0.58 ||
+            (consErrRate >= 0.60 &&
+                consMatchRate <= 0.40 &&
+                errWithBound >= 0.42));
+    if (isSub) return true;
+    if (!allowSkipHypothesis) return false;
+    // Only flag single-word pure skips on substantial content words (>= 3
+    // consonants, wDelMax >= 5.0); shorter function words (like `إِنِّي`, `فِي`,
+    // `مِنْ`, `مَثَلُ`) are frequently compressed/dropped by CTC at fast Hadr pace.
+    if (wDelMax < 5.0 || consTotal < 3) return false;
+
+    // Compare against skip hypothesis: `ref[ctxLo..ws) + ref[we..ctxHi)`.
+    final ms = (ws - ctxLo) + (ctxHi - we);
+    if (_skipRefBuf.length < ms) {
+      _skipRefBuf = Uint8List(ms * 2);
+    }
+    int si = 0;
+    for (int k = ctxLo; k < ws; k++) {
+      _skipRefBuf[si++] = refPh[k];
+    }
+    for (int k = we; k < ctxHi; k++) {
+      _skipRefBuf[si++] = refPh[k];
+    }
+    final skipStride = ms + 1;
+    if (_btPrev.length < skipStride) {
+      _btPrev = Float64List(skipStride * 2);
+      _btCur = Float64List(skipStride * 2);
+    }
+    prev = _btPrev;
+    cur = _btCur;
+    prev.fillRange(0, skipStride, 0.0);
+    for (int i = 1; i <= n; i++) {
+      final subRow = _obs[obsStart + i - 1] * _base;
+      cur[0] = i.toDouble();
+      double prevLeft = i.toDouble();
+      double prevDiag = prev[0];
+      final leftLen = ws - ctxLo;
+      for (int j = 1; j <= ms; j++) {
+        final origK = j <= leftLen ? ctxLo + j - 1 : we + (j - 1 - leftLen);
+        final r = _skipRefBuf[j - 1];
+        final del =
+            refBasmala[origK] == 1
+                ? 0.02
+                : isShort[r] != 0
+                ? 0.5
+                : 1.0;
+        final cDiag = prevDiag + subTable[subRow + r];
+        final upVal = prev[j];
+        final cUp = upVal + 1.0;
+        final cLeft = prevLeft + del;
+        double best = cDiag < cUp ? cDiag : cUp;
+        if (cLeft < best) best = cLeft;
+        cur[j] = best;
+        prevLeft = best;
+        prevDiag = upVal;
+      }
+      final t = prev;
+      prev = cur;
+      cur = t;
+    }
+    _btPrev = prev;
+    _btCur = cur;
+
+    double skipBest = double.infinity;
+    for (int j = 1; j <= ms; j++) {
+      if (prev[j] < skipBest) skipBest = prev[j];
+    }
+    final skipDelta = fullBest - skipBest;
+
+    return skipDelta >= 0.50 * wDelMax && matchRatio <= 0.35;
   }
 
   /// Manually reveals and hints the next unrevealed non-basmala word after
@@ -528,6 +1341,246 @@ class WordFollower {
       return p;
     }
     return null;
+  }
+
+  /// Identifies the exact word the reciter stalled/erred on (preventing
+  /// off-by-1 errors when `_pos` crept over a wrong word via substitutions or
+  /// stopped 1 phoneme early on a dropped trailing short vowel).
+  ///
+  /// Checks the earliest unverified recent word (at most 1 word before `cur`)
+  /// and `cur` itself via a local DP backtrace against the pre-stall audio
+  /// ending at `_pos`. If that word was not cleanly recited, returns it;
+  /// otherwise returns `_nextWord()`.
+  WordPos? _stalledWord() {
+    final cur = current;
+    if (cur == null || cur.basmala || _pos <= 0 || _pos >= ref.length) {
+      return _nextWord();
+    }
+
+    final a = cur.ayah;
+    final w = cur.word;
+    int curStart = _pos - 1;
+    while (curStart > 0 &&
+        ref.isBasmala[curStart - 1] == 0 &&
+        ref.ayahOf[curStart - 1] == a &&
+        ref.wordOf[curStart - 1] == w) {
+      curStart--;
+    }
+    int curEnd = _pos;
+    while (curEnd < ref.length &&
+        ref.isBasmala[curEnd] == 0 &&
+        ref.ayahOf[curEnd] == a &&
+        ref.wordOf[curEnd] == w) {
+      curEnd++;
+    }
+
+    // If wrong speech barely crept (<= 2 phonemes) past the previous word in
+    // the same ayah and that previous word was ALREADY flagged immediately as a
+    // mistake, don't also flag `cur` (+1 duplicate).
+    if ((_pos - curStart) <= 2 && curStart > 0) {
+      int prevEnd = curStart - 1;
+      while (prevEnd >= 0 && ref.isBasmala[prevEnd] == 1) {
+        prevEnd--;
+      }
+      if (prevEnd >= 0 && ref.ayahOf[prevEnd] == a) {
+        final prevKey = wordKey(ref.ayahOf[prevEnd], ref.wordOf[prevEnd]);
+        if (mistakes.contains(prevKey)) {
+          return WordPos(ref.ayahOf[prevEnd], ref.wordOf[prevEnd]);
+        }
+      }
+    }
+
+    // If wrong speech crept slightly (<= 2 phonemes) past an unverified word
+    // into `cur` (e.g. "ثُمَّ إِنَّ رَبَّكَ" matching "إِنَّ" with "ثُمَّ" inserted
+    // before it and creeping 2 phonemes into "الَّذِينَ"), check that preceding
+    // word first; otherwise check `cur`.
+    final candidates = <_PendingWord>[];
+    if (_pendingVerify.isNotEmpty) {
+      final prev = _pendingVerify.last;
+      if (prev.end <= curStart &&
+          (_pos - curStart) <= 2 &&
+          !_verifiedClean.contains(prev.key) &&
+          !mistakes.contains(prev.key) &&
+          !hinted.contains(prev.key)) {
+        candidates.add(prev);
+      }
+    }
+    candidates.add(_PendingWord(curStart, curEnd, wordKey(a, w), 0.0));
+
+    for (final cand in candidates) {
+      if (_stalledCandidateFailed(cand.start, cand.end)) {
+        return WordPos(cand.key ~/ 1000, cand.key % 1000);
+      }
+    }
+    return _nextWord();
+  }
+
+  /// Returns true if candidate word `ref[ws..we)` was not cleanly recited in
+  /// the pre-stall observation segment ending at `_pos`.
+  bool _stalledCandidateFailed(int ws, int we) {
+    final wLen = we - ws;
+    if (wLen <= 0) return false;
+
+    // 1. Structural completeness check (for `cur` when `_pos < we`):
+    //    if at least 1/3 of the word's core phonemes (consonants + long vowels)
+    //    were never even reached by `_pos`, the reciter stalled ON this word.
+    if (_pos < we) {
+      int matchedCore = 0;
+      int remCore = 0;
+      for (int k = ws; k < we; k++) {
+        if (_isShortVowel[ref.ph[k]] == 0) {
+          if (k < _pos) {
+            matchedCore++;
+          } else {
+            remCore++;
+          }
+        }
+      }
+      final totalCore = matchedCore + remCore;
+      if (totalCore > 0 && remCore * 3 >= totalCore) {
+        return true;
+      }
+    }
+
+    // 2. Local backtrace check against the pre-stall phonemes that moved `_pos`
+    //    to its current position: catches cases where wrong speech crept to the
+    //    end of `ws..we` via high-cost substitutions (e.g. `رَبِّ` vs `رَسُولِ`).
+    final preStallEnd = _obs.length - _sinceMove;
+    final availObs = preStallEnd - _obsSegmentStart;
+    if (availObs < 4) return false;
+
+    final ctxLo = math.max(0, ws - 20);
+    final ctxHi = math.min(ref.length, _pos);
+    if (ctxHi <= ws) return true;
+
+    final m = ctxHi - ctxLo;
+    final n = math.min(availObs, math.min(28, m + 8));
+    final obsStart = preStallEnd - n;
+
+    final stride = m + 1;
+    if (_btPrev.length < stride) {
+      _btPrev = Float64List(stride * 2);
+      _btCur = Float64List(stride * 2);
+    }
+    final dirNeeded = (n + 1) * stride;
+    if (_btDir.length < dirNeeded) {
+      _btDir = Uint8List(dirNeeded * 2);
+    }
+
+    var prev = _btPrev;
+    var cur = _btCur;
+    final dir = _btDir;
+    final refPh = ref.ph;
+    final refBasmala = ref.isBasmala;
+    final isShort = _isShortVowel;
+    final isVowel = _isVowel;
+    final subTable = _subTable;
+
+    prev.fillRange(0, stride, 0.0);
+    for (int i = 1; i <= n; i++) {
+      final rowOff = i * stride;
+      final subRow = _obs[obsStart + i - 1] * _base;
+      cur[0] = i.toDouble();
+      dir[rowOff] = 2;
+      double prevLeft = i.toDouble();
+      double prevDiag = prev[0];
+      for (int j = 1; j <= m; j++) {
+        final k = ctxLo + j - 1;
+        final r = refPh[k];
+        final del =
+            refBasmala[k] == 1
+                ? 0.02
+                : isShort[r] != 0
+                ? 0.5
+                : 1.0;
+        final cDiag = prevDiag + subTable[subRow + r];
+        final upVal = prev[j];
+        final cUp = upVal + 1.0;
+        final cLeft = prevLeft + del;
+        double best;
+        int d;
+        if (cDiag <= cUp && cDiag <= cLeft) {
+          best = cDiag;
+          d = 1;
+        } else if (cUp <= cLeft) {
+          best = cUp;
+          d = 2;
+        } else {
+          best = cLeft;
+          d = 3;
+        }
+        cur[j] = best;
+        dir[rowOff + j] = d;
+        prevLeft = best;
+        prevDiag = upVal;
+      }
+      final t = prev;
+      prev = cur;
+      cur = t;
+    }
+    _btPrev = prev;
+    _btCur = cur;
+
+    // Backtrace from the end of `ctxHi` (`_pos`) to measure error inside `[ws, we)`.
+    double wDelMax = 0.0;
+    int consTotal = 0;
+    for (int k = ws; k < we; k++) {
+      final r = refPh[k];
+      wDelMax += isShort[r] != 0 ? 0.5 : 1.0;
+      if (isVowel[r] == 0) consTotal++;
+    }
+    if (wDelMax < 1.5) return false;
+
+    double wCost = 0.0;
+    int consErr = 0;
+    // Account for any trailing phonemes of `[ws, we)` past `_pos`.
+    for (int k = ctxHi; k < we; k++) {
+      final r = refPh[k];
+      wCost += isShort[r] != 0 ? 0.5 : 1.0;
+      if (isVowel[r] == 0) consErr++;
+    }
+
+    int bi = n;
+    int bj = m;
+    while (bi > 0) {
+      final d = dir[bi * stride + bj];
+      if (d == 1) {
+        final rk = ctxLo + bj - 1;
+        if (rk >= ws && rk < we) {
+          final r = refPh[rk];
+          final sc = subTable[_obs[obsStart + bi - 1] * _base + r];
+          wCost += sc;
+          if (sc >= 0.5 && isVowel[r] == 0) consErr++;
+        }
+        bi--;
+        bj--;
+      } else if (d == 2) {
+        final posRef = ctxLo + bj;
+        if (posRef > ws && posRef < we) {
+          wCost += 1.0;
+          if (isVowel[_obs[obsStart + bi - 1]] == 0) consErr++;
+        } else if (posRef == ws) {
+          // Wrong phonemes inserted right before `cur` (e.g. "سَبْعَ" before
+          // "سَمَاوَاتٍ" partially matching "الْمَوْتَ") indicate `cur` itself
+          // was replaced/garbled rather than cleanly recited.
+          wCost += 0.5;
+          if (isVowel[_obs[obsStart + bi - 1]] == 0) consErr++;
+        }
+        bi--;
+      } else {
+        final rk = ctxLo + bj - 1;
+        if (rk >= ws && rk < we) {
+          final r = refPh[rk];
+          wCost += isShort[r] != 0 ? 0.5 : 1.0;
+          if (isVowel[r] == 0) consErr++;
+        }
+        bj--;
+      }
+    }
+
+    final errRatio = wCost / wDelMax;
+    final consErrRate = consTotal > 0 ? consErr / consTotal : 0.0;
+    return errRatio >= 0.45 && (consTotal == 0 || consErrRate >= 0.45);
   }
 
   /// The first (non-basmala) word after the current one.
@@ -706,7 +1759,12 @@ class WordFollower {
           _clearPending();
           _locked = true;
           _postLockWordMoves = 0;
-          _moveTo(end, from: math.max(0, end - hLen), isInitialLock: true);
+          _moveTo(
+            end,
+            from: math.max(0, end - hLen),
+            isInitialLock: true,
+            segmentObsLen: hLen,
+          );
         }
         return;
       }
@@ -719,7 +1777,8 @@ class WordFollower {
   }
 
   /// Semi-global alignment of `obs[hStart..hStart+hLen)` against a substring of
-  /// `ref[lo..hi)` that may start anywhere. Returns `(bestEnd, bestCost,
+  /// `ref[lo..hi)` that may start anywhere up to `maxStartRef` (or anywhere in
+  /// `[lo, hi]` when `maxStartRef` is null). Returns `(bestEnd, bestCost,
   /// runnerUpCost)` where `runnerUpCost` is the lowest cost outside
   /// `bestEnd ± _clusterRadius` (or `double.infinity` if none).
   (int, double, double) _alignWithRunnerUp(
@@ -728,8 +1787,10 @@ class WordFollower {
     int hLen,
     int lo,
     int hi,
-    int expect,
-  ) {
+    int expect, {
+    int? maxStartRef,
+    int? minEndRef,
+  }) {
     final m = hi - lo;
     final needed = m + 1;
     if (_prevRow.length < needed) {
@@ -743,7 +1804,15 @@ class WordFollower {
 
     var prev = _prevRow;
     var cur = _curRow;
-    prev.fillRange(0, needed, 0.0); // free start anywhere in the window
+    if (maxStartRef == null) {
+      prev.fillRange(0, needed, 0.0); // free start anywhere in the window
+    } else {
+      final freeEnd = (maxStartRef - lo).clamp(0, m);
+      prev.fillRange(0, freeEnd + 1, 0.0);
+      if (freeEnd + 1 < needed) {
+        prev.fillRange(freeEnd + 1, needed, 1e9);
+      }
+    }
 
     final refPh = ref.ph;
     final refBasmala = ref.isBasmala;
@@ -785,7 +1854,8 @@ class WordFollower {
 
     int best = -1;
     double bestCost = double.infinity;
-    for (int j = 1; j <= m; j++) {
+    final jMin = minEndRef != null ? (minEndRef - lo).clamp(1, m) : 1;
+    for (int j = jMin; j <= m; j++) {
       final c = prev[j];
       if (c < bestCost - 1e-9 ||
           (c < bestCost + 1e-9 &&
@@ -806,4 +1876,12 @@ class WordFollower {
     }
     return (best, bestCost, runnerUpCost);
   }
+}
+
+class _PendingWord {
+  final int start;
+  final int end;
+  final int key;
+  final double passCost;
+  const _PendingWord(this.start, this.end, this.key, this.passCost);
 }

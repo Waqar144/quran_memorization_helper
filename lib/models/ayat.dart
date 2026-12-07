@@ -113,31 +113,52 @@ class ParaAyatModel extends ChangeNotifier {
   void addAyahs(List<Ayat> newAyahs) {
     if (newAyahs.isEmpty) return;
 
-    Ayat first = newAyahs.first;
-    for (final a in _ayats) {
-      if (a.ayahIdx == first.ayahIdx) {
-        for (final int w in first.markedWords) {
-          if (!a.markedWords.contains(w)) {
-            a.markedWords.add(w);
+    // Group & deduplicate incoming ayahs first so interleaved new + existing
+    // entries always merge cleanly without creating duplicate Ayat rows.
+    final grouped = <int, Ayat>{};
+    for (final Ayat a in newAyahs) {
+      if (a.ayahIdx < 0 || a.ayahIdx >= 6236) continue;
+      final prev = grouped[a.ayahIdx];
+      if (prev == null) {
+        grouped[a.ayahIdx] = Ayat(
+          a.text,
+          a.markedWords.toSet().toList()..sort(),
+          ayahIdx: a.ayahIdx,
+        );
+      } else {
+        for (final int w in a.markedWords) {
+          if (!prev.markedWords.contains(w)) {
+            prev.markedWords.add(w);
           }
         }
-        newAyahs.removeAt(0);
-        if (newAyahs.isEmpty) {
-          break;
-        }
-        first = newAyahs.first;
+        prev.markedWords.sort();
       }
     }
 
-    // validate and add
-    for (final Ayat a in newAyahs) {
-      if (a.ayahIdx < 0 || a.ayahIdx > 6236) continue;
-      _ayats.add(a);
+    if (grouped.isEmpty) return;
+
+    bool addedNew = false;
+    for (final Ayat incoming in grouped.values) {
+      final existingIdx = binarySearch(_ayats, incoming.ayahIdx);
+      if (existingIdx != -1) {
+        final existing = _ayats[existingIdx];
+        for (final int w in incoming.markedWords) {
+          if (!existing.markedWords.contains(w)) {
+            existing.markedWords.add(w);
+          }
+        }
+        existing.markedWords.sort();
+      } else {
+        _ayats.add(incoming);
+        addedNew = true;
+      }
     }
 
-    _ayats.sort((Ayat a, Ayat b) {
-      return a.ayahIdx - b.ayahIdx;
-    });
+    if (addedNew) {
+      _ayats.sort((Ayat a, Ayat b) {
+        return a.ayahIdx - b.ayahIdx;
+      });
+    }
 
     notifyListeners();
     persist();

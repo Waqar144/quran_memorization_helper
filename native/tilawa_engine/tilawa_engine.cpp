@@ -39,12 +39,19 @@ struct TilawaEngine {
   static constexpr int kFeatRingMask = kFeatRingFrames - 1;
   static constexpr int kDrainChunk = 1600;     // 100 ms max drain per worker iteration
   static constexpr int kMaxStepPhonemes = 64;
+  static constexpr uint32_t kHistoryCapacity = 16000 * 10;  // 10s rolling PCM16 (~320 KB)
 
   tilawa::ModelManifest manifest;
   tilawa::Fbank fbank;
   tilawa::AdaptiveVad vad;
   tilawa::OrtRunner runner;
   tilawa::SpscFloatRing<65536> audio_ring;
+
+  // Rolling 10s PCM16 history buffer for per-mistake review clip snapshots
+  std::mutex history_mu;
+  std::vector<int16_t> history_pcm;
+  uint32_t history_write = 0;
+  uint32_t history_count = 0;
 
   // Fixed circular mel-frame ring (zero heap allocs)
   std::vector<float> feat_ring;
@@ -75,7 +82,66 @@ struct TilawaEngine {
   float tmp_frames[64 * tilawa::kMels];
   tilawa::DecodedPhoneme step_phonemes[kMaxStepPhonemes];
 
-  TilawaEngine() : feat_ring(kFeatRingFrames * tilawa::kMels, 0.0f) {}
+  TilawaEngine()
+      : history_pcm(kHistoryCapacity, 0),
+        feat_ring(kFeatRingFrames * tilawa::kMels, 0.0f) {}
+
+  void ResetHistory() {
+    std::lock_guard<std::mutex> lock(history_mu);
+    history_write = 0;
+    history_count = 0;
+  }
+
+  void AppendHistoryPcm16(const int16_t* pcm, int32_t count) {
+    if (!pcm || count <= 0) return;
+    std::lock_guard<std::mutex> lock(history_mu);
+    const uint32_t cap = kHistoryCapacity;
+    if (static_cast<uint32_t>(count) >= cap) {
+      std::memcpy(history_pcm.data(), pcm + (count - cap), cap * sizeof(int16_t));
+      history_write = 0;
+      history_count = cap;
+      return;
+    }
+    const uint32_t n = static_cast<uint32_t>(count);
+    const uint32_t first = std::min(n, cap - history_write);
+    std::memcpy(history_pcm.data() + history_write, pcm, first * sizeof(int16_t));
+    if (first < n) {
+      std::memcpy(history_pcm.data(), pcm + first, (n - first) * sizeof(int16_t));
+    }
+    history_write = (history_write + n) % cap;
+    history_count = std::min(cap, history_count + n);
+  }
+
+  void AppendHistoryFloat(const float* samples, int32_t count) {
+    if (!samples || count <= 0) return;
+    std::lock_guard<std::mutex> lock(history_mu);
+    const uint32_t cap = kHistoryCapacity;
+    int32_t start = 0;
+    if (static_cast<uint32_t>(count) > cap) {
+      start = count - static_cast<int32_t>(cap);
+    }
+    for (int32_t i = start; i < count; ++i) {
+      float v = std::clamp(samples[i] * 32768.0f, -32768.0f, 32767.0f);
+      history_pcm[history_write] = static_cast<int16_t>(v);
+      history_write = (history_write + 1) % cap;
+      if (history_count < cap) ++history_count;
+    }
+  }
+
+  int32_t CopyRecentPcm16(int32_t max_samples, int16_t* out_pcm) {
+    if (!out_pcm || max_samples <= 0) return 0;
+    std::lock_guard<std::mutex> lock(history_mu);
+    const uint32_t to_copy = std::min(static_cast<uint32_t>(max_samples), history_count);
+    if (to_copy == 0) return 0;
+    const uint32_t cap = kHistoryCapacity;
+    const uint32_t start = (history_write + cap - to_copy) % cap;
+    const uint32_t first = std::min(to_copy, cap - start);
+    std::memcpy(out_pcm, history_pcm.data() + start, first * sizeof(int16_t));
+    if (first < to_copy) {
+      std::memcpy(out_pcm + first, history_pcm.data(), (to_copy - first) * sizeof(int16_t));
+    }
+    return static_cast<int32_t>(to_copy);
+  }
 
   void ResetProcessingState() {
     fbank.Reset();
@@ -323,6 +389,7 @@ TILAWA_EXPORT int32_t tilawa_engine_start(
   tilawa_engine_stop(engine);
 
   engine->audio_ring.Reset();
+  engine->ResetHistory();
   engine->vad.SetEnabled(vad_enabled != 0);
   engine->ResetProcessingState();
   engine->steps_run.store(0, std::memory_order_relaxed);
@@ -362,6 +429,7 @@ TILAWA_EXPORT void tilawa_engine_reset(TilawaEngine* engine) {
     engine->wake_cv.notify_one();
   } else {
     engine->audio_ring.Reset();
+    engine->ResetHistory();
     engine->ResetProcessingState();
   }
 }
@@ -371,6 +439,7 @@ TILAWA_EXPORT int32_t tilawa_engine_push_pcm16(
     const int16_t* pcm,
     int32_t count) {
   if (!engine || !pcm || count <= 0) return 0;
+  engine->AppendHistoryPcm16(pcm, count);
   const uint32_t written = engine->audio_ring.PushPcm16(pcm, static_cast<uint32_t>(count));
   engine->samples_pushed.fetch_add(written, std::memory_order_relaxed);
   engine->chunks_pushed.fetch_add(1, std::memory_order_relaxed);
@@ -391,6 +460,7 @@ TILAWA_EXPORT int32_t tilawa_engine_push_float(
     const float* samples,
     int32_t count) {
   if (!engine || !samples || count <= 0) return 0;
+  engine->AppendHistoryFloat(samples, count);
   const uint32_t written = engine->audio_ring.PushFloat(samples, static_cast<uint32_t>(count));
   engine->samples_pushed.fetch_add(written, std::memory_order_relaxed);
   engine->chunks_pushed.fetch_add(1, std::memory_order_relaxed);
@@ -441,6 +511,14 @@ TILAWA_EXPORT void tilawa_engine_get_stats(
   out_stats->using_xnnpack = engine->runner.using_xnnpack() ? 1 : 0;
   out_stats->vad_enabled = engine->vad.enabled() ? 1 : 0;
   out_stats->running = engine->running.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+TILAWA_EXPORT int32_t tilawa_engine_copy_recent_pcm16(
+    TilawaEngine* engine,
+    int32_t max_samples,
+    int16_t* out_pcm) {
+  if (!engine) return 0;
+  return engine->CopyRecentPcm16(max_samples, out_pcm);
 }
 
 }  // extern "C"

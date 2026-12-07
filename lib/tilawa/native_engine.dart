@@ -173,6 +173,19 @@ typedef _GetStatsDart =
       ffi.Pointer<_NativeStats> outStats,
     );
 
+typedef _CopyRecentPcm16Native =
+    ffi.Int32 Function(
+      ffi.Pointer<_TilawaEngineOpaque> engine,
+      ffi.Int32 maxSamples,
+      ffi.Pointer<ffi.Int16> outPcm,
+    );
+typedef _CopyRecentPcm16Dart =
+    int Function(
+      ffi.Pointer<_TilawaEngineOpaque> engine,
+      int maxSamples,
+      ffi.Pointer<ffi.Int16> outPcm,
+    );
+
 class _TilawaBindings {
   static _TilawaBindings? _cached;
 
@@ -187,6 +200,7 @@ class _TilawaBindings {
   final _PushFloatDart pushFloat;
   final _PushPcm16Dart pushPcm16;
   final _GetStatsDart getStats;
+  final _CopyRecentPcm16Dart copyRecentPcm16;
 
   _TilawaBindings._(ffi.DynamicLibrary lib)
     : alloc = lib.lookupFunction<_AllocNative, _AllocDart>('tilawa_alloc'),
@@ -215,7 +229,11 @@ class _TilawaBindings {
       ),
       getStats = lib.lookupFunction<_GetStatsNative, _GetStatsDart>(
         'tilawa_engine_get_stats',
-      );
+      ),
+      copyRecentPcm16 = lib
+          .lookupFunction<_CopyRecentPcm16Native, _CopyRecentPcm16Dart>(
+            'tilawa_engine_copy_recent_pcm16',
+          );
 
   static _TilawaBindings load({String? libPath}) {
     if (_cached != null && libPath == null) return _cached!;
@@ -458,6 +476,22 @@ class NativeTilawaEngine {
     );
   }
 
+  /// Copies up to [maxSamples] of the most recent 16 kHz mono PCM16 audio
+  /// recorded by the engine (for per-mistake review clip playback).
+  Int16List copyRecentPcm16(int maxSamples) {
+    if (_handle == ffi.nullptr || maxSamples <= 0) return Int16List(0);
+    final ptr = _b.alloc(maxSamples * 2).cast<ffi.Int16>();
+    try {
+      final n = _b.copyRecentPcm16(_handle, maxSamples, ptr);
+      if (n <= 0) return Int16List(0);
+      final out = Int16List(n);
+      out.setAll(0, ptr.asTypedList(n));
+      return out;
+    } finally {
+      _b.free(ptr.cast());
+    }
+  }
+
   void dispose() {
     stop();
     if (_handle != ffi.nullptr) {
@@ -490,6 +524,7 @@ class NativeAudioCapture {
   );
 
   static void Function(String reason)? _onInterrupted;
+  static void Function()? _onPlaybackComplete;
   static bool _handlerRegistered = false;
 
   static void _ensureHandler() {
@@ -499,6 +534,10 @@ class NativeAudioCapture {
       if (call.method == 'onInterrupted') {
         final reason = call.arguments?.toString() ?? 'interrupted';
         _onInterrupted?.call(reason);
+      } else if (call.method == 'onPlaybackComplete') {
+        final cb = _onPlaybackComplete;
+        _onPlaybackComplete = null;
+        cb?.call();
       }
     });
   }
@@ -531,5 +570,73 @@ class NativeAudioCapture {
     _onInterrupted = null;
     if (!Platform.isAndroid) return;
     await _channel.invokeMethod<void>('stopCapture');
+  }
+}
+
+/// Plays 16 kHz mono PCM16 review clips (Android `AudioTrack` or Linux `pacat`).
+class NativeAudioPlayback {
+  NativeAudioPlayback._();
+
+  static Process? _linuxPlayProc;
+  static int _playGeneration = 0;
+
+  static Future<void> playPcm16(
+    Int16List samples, {
+    void Function()? onComplete,
+  }) async {
+    await stop();
+    if (samples.isEmpty) {
+      onComplete?.call();
+      return;
+    }
+    final gen = ++_playGeneration;
+    final bytes = Uint8List.fromList(
+      samples.buffer.asUint8List(samples.offsetInBytes, samples.lengthInBytes),
+    );
+    if (Platform.isAndroid) {
+      NativeAudioCapture._ensureHandler();
+      NativeAudioCapture._onPlaybackComplete = () {
+        if (gen == _playGeneration) onComplete?.call();
+      };
+      await NativeAudioCapture._channel.invokeMethod<void>('playPcm16', {
+        'pcm': bytes,
+      });
+    } else if (Platform.isLinux) {
+      try {
+        final proc = await Process.start('pacat', const [
+          '--playback',
+          '--raw',
+          '--format=s16le',
+          '--rate=16000',
+          '--channels=1',
+        ]);
+        _linuxPlayProc = proc;
+        proc.stdin.add(bytes);
+        await proc.stdin.flush();
+        await proc.stdin.close();
+        unawaited(
+          proc.exitCode.then((_) {
+            if (_linuxPlayProc == proc) _linuxPlayProc = null;
+            if (gen == _playGeneration) onComplete?.call();
+          }),
+        );
+      } catch (_) {
+        if (gen == _playGeneration) onComplete?.call();
+      }
+    } else {
+      onComplete?.call();
+    }
+  }
+
+  static Future<void> stop() async {
+    _playGeneration++;
+    NativeAudioCapture._onPlaybackComplete = null;
+    if (Platform.isAndroid) {
+      await NativeAudioCapture._channel.invokeMethod<void>('stopPlayback');
+    } else if (Platform.isLinux) {
+      final p = _linuxPlayProc;
+      _linuxPlayProc = null;
+      p?.kill();
+    }
   }
 }

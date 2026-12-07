@@ -448,5 +448,570 @@ void main() {
     }
     expect(follower.current!.ayah, 4);
     expect(follower.hinted, isEmpty);
+    expect(follower.mistakes, isEmpty);
+  });
+
+  test('WordFollower mistake detection: zero false positives on golden audio and Hifz backtracking', () {
+    final ref = Reference.buildFromText(phonemesText, tokens, surahStarts);
+    final idOf = {for (int i = 0; i < tokens.length; i++) tokens[i]: i + 1};
+
+    // 1. Clean golden Fatiha & Al-Mulk recordings must produce ZERO mistakes.
+    for (final (path, surahIdx) in const [
+      ('tilawa_spike/golden/golden_fatiha.json', 0),
+      ('tilawa_spike/golden/golden_mulk.json', 66),
+    ]) {
+      final f = File(path);
+      if (!f.existsSync()) continue;
+      final g = jsonDecode(f.readAsStringSync()) as Map<String, dynamic>;
+      final phList = g['phonemes'] as List;
+      final ids = <int>[];
+      for (final entry in phList) {
+        final p = (entry as List)[0] as String;
+        if (p == '|' || p == '~') continue;
+        final id = idOf[p];
+        if (id != null) ids.add(id);
+      }
+      final follower = WordFollower(
+        ref,
+        tokens,
+        hintAyah: toAbsoluteAyahOffset(surahIdx, 0),
+        enableMistakeDetection: true,
+      );
+      for (int i = 0; i < ids.length; i += 4) {
+        follower.push(ids.sublist(i, (i + 4).clamp(0, ids.length)));
+      }
+      expect(follower.locked, isTrue, reason: path);
+      expect(
+        follower.mistakes,
+        isEmpty,
+        reason: 'Clean golden recitation ($path) must have 0 false mistakes',
+      );
+    }
+
+    // 2. Natural Hifz backtracking / ayah restart with mistake detection ON:
+    // Recite Al-Mulk ayahs 0..2, restart ayah 2 from word 0, then backtrack to
+    // ayah 1 and continue through ayah 3 -> must NOT flag any mistakes.
+    final mulk0 = toAbsoluteAyahOffset(66, 0);
+    final btFollower = WordFollower(
+      ref,
+      tokens,
+      hintAyah: mulk0,
+      hintEndAyah: mulk0 + 10,
+      enableMistakeDetection: true,
+    );
+    void feedRange(int start, int end) {
+      for (int i = start; i < end; i += 4) {
+        btFollower.push([
+          for (int j = i; j < (i + 4).clamp(0, end); j++) ref.ph[j],
+        ]);
+      }
+    }
+
+    feedRange(ref.ayahStart[mulk0], ref.ayahStart[mulk0 + 3]);
+    expect(btFollower.locked, isTrue);
+    expect(btFollower.current!.ayah, mulk0 + 2);
+
+    // Restart ayah 2 from its beginning.
+    feedRange(ref.ayahStart[mulk0 + 2], ref.ayahStart[mulk0 + 3]);
+    // Backtrack to ayah 1 and continue through ayah 3.
+    feedRange(ref.ayahStart[mulk0 + 1], ref.ayahStart[mulk0 + 4]);
+
+    expect(btFollower.current!.ayah, mulk0 + 3);
+    expect(btFollower.mistakes, isEmpty);
+  });
+
+  test('WordFollower detects skipped, substituted, and stalled words when enabled (and not when disabled)', () async {
+    final ref = Reference.buildFromText(phonemesText, tokens, surahStarts);
+    final mulk0 = toAbsoluteAyahOffset(66, 0);
+    final mulk1 = mulk0 + 1;
+
+    // Helper: phoneme span [start, end) of word `targetWord` in `ayah`.
+    (int, int) wordSpan(int ayah, int targetWord) {
+      int s = ref.ayahStart[ayah];
+      final e = ref.ayahStart[ayah + 1];
+      while (s < e && (ref.isBasmala[s] == 1 || ref.wordOf[s] != targetWord)) {
+        s++;
+      }
+      int end = s;
+      while (end < e && ref.isBasmala[end] == 0 && ref.wordOf[end] == targetWord) {
+        end++;
+      }
+      return (s, end);
+    }
+
+    // Target word: Al-Mulk ayah 2 (mulk1), word 2 (الْمَوْتَ).
+    final (ws, we) = wordSpan(mulk1, 2);
+    expect(we - ws, greaterThanOrEqualTo(4));
+    final targetKey = WordFollower.wordKey(mulk1, 2);
+
+    // 1. Skipped word: recite mulk0 + mulk1 omitting word 2, then continue into mulk2.
+    final skipStream = <int>[
+      for (int i = ref.ayahStart[mulk0]; i < ws; i++) ref.ph[i],
+      for (int i = we; i < ref.ayahStart[mulk0 + 3]; i++) ref.ph[i],
+    ];
+    final skipOn = WordFollower(
+      ref,
+      tokens,
+      hintAyah: mulk0,
+      enableMistakeDetection: true,
+    );
+    final skipOff = WordFollower(
+      ref,
+      tokens,
+      hintAyah: mulk0,
+      enableMistakeDetection: false,
+    );
+    int? detectedAtAyah;
+    for (int i = 0; i < skipStream.length; i += 4) {
+      final chunk = skipStream.sublist(i, (i + 4).clamp(0, skipStream.length));
+      skipOn.push(chunk);
+      skipOff.push(chunk);
+      if (detectedAtAyah == null && skipOn.mistakes.contains(targetKey)) {
+        detectedAtAyah = skipOn.current?.ayah;
+      }
+    }
+    expect(skipOn.mistakes, contains(targetKey));
+    expect(detectedAtAyah, mulk1, reason: 'Skipped word should be flagged while still in the same ayah (1-2 words ahead)');
+    expect(skipOff.mistakes, isEmpty);
+
+    // 2. Substituted word: replace word 2 of mulk1 with a clearly different word
+    //    (first word of Surah Al-Fatiha ayah 2: "الْحَمْدُ"), then continue cleanly.
+    final (wrongS, wrongE) = wordSpan(1, 0);
+    final subStream = <int>[
+      for (int i = ref.ayahStart[mulk0]; i < ws; i++) ref.ph[i],
+      for (int i = wrongS; i < wrongE; i++) ref.ph[i],
+      for (int i = we; i < ref.ayahStart[mulk0 + 3]; i++) ref.ph[i],
+    ];
+    final subOn = WordFollower(
+      ref,
+      tokens,
+      hintAyah: mulk0,
+      enableMistakeDetection: true,
+    );
+    for (int i = 0; i < subStream.length; i += 4) {
+      subOn.push(subStream.sublist(i, (i + 4).clamp(0, subStream.length)));
+    }
+    expect(subOn.mistakes, contains(targetKey));
+
+    // 3. Stall / wrong continuation: recite mulk0 cleanly, then unrelated phonemes
+    //    (from Surah An-Nas: "قُلْ أَعُوذُ بِرَبِّ النَّاسِ") -> flags the next expected word in mulk1.
+    final stallOn = WordFollower(
+      ref,
+      tokens,
+      hintAyah: mulk0,
+      enableMistakeDetection: true,
+    );
+    for (int i = ref.ayahStart[mulk0]; i < ref.ayahStart[mulk1]; i += 4) {
+      stallOn.push([
+        for (int j = i; j < (i + 4).clamp(0, ref.ayahStart[mulk1]); j++) ref.ph[j],
+      ]);
+    }
+    expect(stallOn.locked, isTrue);
+    final nas0 = toAbsoluteAyahOffset(113, 0);
+    int nasStart = ref.ayahStart[nas0];
+    while (ref.isBasmala[nasStart] == 1) {
+      nasStart++;
+    }
+    final wrongCont = [
+      for (int i = nasStart; i < nasStart + 20; i++) ref.ph[i],
+    ];
+    for (int i = 0; i < wrongCont.length; i += 4) {
+      stallOn.push(wrongCont.sublist(i, (i + 4).clamp(0, wrongCont.length)));
+    }
+    expect(stallOn.mistakes, contains(WordFollower.wordKey(mulk1, 0)));
+
+    // 4. Session summary via Recitation.stop() merges mistakes + hints & emits pending review.
+    final rec = Recitation.instance;
+    final sumFollower = WordFollower(
+      ref,
+      tokens,
+      hintAyah: mulk0,
+      enableMistakeDetection: true,
+    );
+    try {
+      rec.debugStartWithFollower(sumFollower);
+      for (int i = 0; i < skipStream.length; i += 4) {
+        rec.debugPushPhonemes(
+          skipStream.sublist(i, (i + 4).clamp(0, skipStream.length)),
+        );
+      }
+      expect(rec.wordDisplay(mulk1, 2), WordDisplay.hinted);
+      final hintedPos = rec.revealNextHint();
+      expect(hintedPos, isNotNull);
+
+      final summary = await rec.stop();
+      expect(summary, isNotNull);
+      expect(summary!.mistakeCount, greaterThanOrEqualTo(1));
+      expect(summary.hintCount, 1);
+      expect(
+        summary.items.any(
+          (i) => i.ayahIdx == mulk1 && i.wordIdx == 2 && i.isMistake,
+        ),
+        isTrue,
+      );
+      expect(rec.pendingReviewListenable.value, equals(summary));
+      expect(rec.consumePendingReview(), equals(summary));
+      expect(rec.pendingReviewListenable.value, isNull);
+    } finally {
+      await rec.stop(emitReview: false);
+    }
+  });
+
+  test('WordFollower never skips ayahs or multi-word phrases and flags the exact divergence word', () {
+    final ref = Reference.buildFromText(phonemesText, tokens, surahStarts);
+    final mulk0 = toAbsoluteAyahOffset(66, 0);
+    final mulk1 = mulk0 + 1;
+    final mulk2 = mulk0 + 2;
+    final mulk3 = mulk0 + 3;
+    final mulk4 = mulk0 + 4;
+
+    // 1a. Mutashabiha wrong next ayah: Al-Mulk:2 and Al-Mulk:3 both open with
+    //     "الَّذِي خَلَقَ" (words 0..1). Reciting Al-Mulk:3 instead of Al-Mulk:2
+    //     must NOT jump forward to Al-Mulk:3 — it stays at Al-Mulk:2 and flags
+    //     word 2 ("الْمَوْتَ", exact divergence point).
+    final skipAyahStream = <int>[
+      for (int i = ref.ayahStart[mulk0]; i < ref.ayahStart[mulk1]; i++) ref.ph[i],
+      for (int i = ref.ayahStart[mulk2]; i < ref.ayahStart[mulk2 + 1]; i++) ref.ph[i],
+    ];
+    final followerOn = WordFollower(
+      ref,
+      tokens,
+      hintAyah: mulk0,
+      enableMistakeDetection: true,
+    );
+    final followerOff = WordFollower(
+      ref,
+      tokens,
+      hintAyah: mulk0,
+      enableMistakeDetection: false,
+    );
+    for (int i = 0; i < skipAyahStream.length; i += 4) {
+      final chunk = skipAyahStream.sublist(
+        i,
+        (i + 4).clamp(0, skipAyahStream.length),
+      );
+      followerOn.push(chunk);
+      followerOff.push(chunk);
+    }
+
+    expect(followerOn.locked, isTrue);
+    expect(followerOn.current!.ayah, mulk1, reason: 'Must never jump into mulk2');
+    expect(followerOn.mistakes, equals({WordFollower.wordKey(mulk1, 2)}));
+    expect(followerOff.current!.ayah, mulk1);
+    expect(followerOff.mistakes, isEmpty);
+
+    // 1b. Non-overlapping wrong next ayah: recite Al-Mulk:1..3, then recite
+    //     Al-Mulk:5 ("وَلَقَدْ زَيَّنَّا...") instead of Al-Mulk:4 -> must NOT
+    //     jump to Al-Mulk:5; stays at end of Al-Mulk:3 and flags word 0 of Al-Mulk:4!
+    final skipAyah4Stream = <int>[
+      for (int i = ref.ayahStart[mulk0]; i < ref.ayahStart[mulk3]; i++) ref.ph[i],
+      for (int i = ref.ayahStart[mulk4]; i < ref.ayahStart[mulk4 + 1]; i++) ref.ph[i],
+    ];
+    final ayah4Follower = WordFollower(
+      ref,
+      tokens,
+      hintAyah: mulk0,
+      enableMistakeDetection: true,
+    );
+    for (int i = 0; i < skipAyah4Stream.length; i += 4) {
+      ayah4Follower.push(
+        skipAyah4Stream.sublist(i, (i + 4).clamp(0, skipAyah4Stream.length)),
+      );
+    }
+    expect(ayah4Follower.current!.ayah, lessThan(mulk4));
+    expect(ayah4Follower.mistakes, equals({WordFollower.wordKey(mulk3, 0)}));
+
+    // 2. Skipping a 6-word phrase inside Al-Mulk:3 (words 2..7) must NOT jump to word 8;
+    //    must stay at word 1 and flag word 2 exactly (not off-by-1).
+    (int, int) wordSpan(int ayah, int targetWord) {
+      int s = ref.ayahStart[ayah];
+      final e = ref.ayahStart[ayah + 1];
+      while (s < e && (ref.isBasmala[s] == 1 || ref.wordOf[s] != targetWord)) {
+        s++;
+      }
+      int end = s;
+      while (end < e && ref.isBasmala[end] == 0 && ref.wordOf[end] == targetWord) {
+        end++;
+      }
+      return (s, end);
+    }
+
+    final (w2Start, _) = wordSpan(mulk2, 2);
+    final (w8Start, _) = wordSpan(mulk2, 8);
+    final skipPhraseStream = <int>[
+      for (int i = ref.ayahStart[mulk0]; i < w2Start; i++) ref.ph[i],
+      for (int i = w8Start; i < ref.ayahStart[mulk2 + 1]; i++) ref.ph[i],
+    ];
+    final phraseFollower = WordFollower(
+      ref,
+      tokens,
+      hintAyah: mulk0,
+      enableMistakeDetection: true,
+    );
+    for (int i = 0; i < skipPhraseStream.length; i += 4) {
+      phraseFollower.push(
+        skipPhraseStream.sublist(
+          i,
+          (i + 4).clamp(0, skipPhraseStream.length),
+        ),
+      );
+    }
+    expect(phraseFollower.current!.ayah, mulk2);
+    expect(phraseFollower.current!.word, lessThan(4));
+    expect(phraseFollower.mistakes, equals({WordFollower.wordKey(mulk2, 2)}));
+  });
+
+  test('WordFollower catches similar-pattern Arabic wrong words and avoids off-by-1 on stalls', () {
+    final ref = Reference.buildFromText(phonemesText, tokens, surahStarts);
+    final idOf = {for (int i = 0; i < tokens.length; i++) tokens[i]: i + 1};
+    List<int> phOf(String s) => [
+      for (final r in s.runes) idOf[String.fromCharCode(r)]!,
+    ];
+
+    (int, int) wordSpan(int ayah, int targetWord) {
+      int s = ref.ayahStart[ayah];
+      final e = ref.ayahStart[ayah + 1];
+      while (s < e && (ref.isBasmala[s] == 1 || ref.wordOf[s] != targetWord)) {
+        s++;
+      }
+      int end = s;
+      while (end < e && ref.isBasmala[end] == 0 && ref.wordOf[end] == targetWord) {
+        end++;
+      }
+      return (s, end);
+    }
+
+    // 1. Single wrong word mid-recitation with shared Arabic prefix/suffix
+    //    (1:2:3 العالمين -> المؤمنين, 1:3:1 الرحيم -> الرحمن, 1:6:2 المستقيم -> العظيم):
+    //    Option A: advances past that 1 wrong word and flags that EXACT word (no off-by-1).
+    for (final (label, ayah, wIdx, wrongPh) in [
+      ('العالمين -> المؤمنين', 1, 3, 'aلمuءمiنIنa'),
+      ('الرحيم -> الرحمن', 2, 1, 'aرaحمAنi'),
+      ('المستقيم -> العظيم', 5, 2, 'aلعaظIمa'),
+      ('يوم -> ملك', 3, 1, 'مaلiكi'),
+    ]) {
+      final (ws, we) = wordSpan(ayah, wIdx);
+      final stream = <int>[
+        for (int i = ref.ayahStart[0]; i < ws; i++) ref.ph[i],
+        ...phOf(wrongPh),
+        for (int i = we; i < ref.ayahStart[7]; i++) ref.ph[i],
+      ];
+      final f = WordFollower(
+        ref,
+        tokens,
+        hintAyah: 0,
+        enableMistakeDetection: true,
+      );
+      for (int i = 0; i < stream.length; i += 4) {
+        f.push(stream.sublist(i, (i + 4).clamp(0, stream.length)));
+      }
+      f.flushPendingVerification();
+      expect(
+        f.mistakes,
+        equals({WordFollower.wordKey(ayah, wIdx)}),
+        reason: 'Case "$label" should flag exact word $ayah:$wIdx (got ${f.mistakes})',
+      );
+    }
+
+    // 2. Stall with partial prefix overlap: recite Fatiha up to 1:2:1 (لِلَّهِ),
+    //    then say wrong continuation starting with `رa` ("رaسUلi كaرIمa...") instead
+    //    of 1:2:2 (رَبِّ). Must flag 1:2:2 (رَبِّ), NOT 1:2:3 (الْعَالَمِينَ)!
+    final (rabbiStart, _) = wordSpan(1, 2);
+    final stallPrefixStream = <int>[
+      for (int i = ref.ayahStart[0]; i < rabbiStart; i++) ref.ph[i],
+      ...phOf('رaسUلiكaرIمaعaظIمaحaكIمaغaفUر'),
+    ];
+    final stallFollower = WordFollower(
+      ref,
+      tokens,
+      hintAyah: 0,
+      enableMistakeDetection: true,
+    );
+    for (int i = 0; i < stallPrefixStream.length; i += 4) {
+      stallFollower.push(
+        stallPrefixStream.sublist(
+          i,
+          (i + 4).clamp(0, stallPrefixStream.length),
+        ),
+      );
+    }
+    expect(
+      stallFollower.mistakes,
+      equals({WordFollower.wordKey(1, 2)}),
+      reason: 'Prefix overlap on رَبِّ must flag رَبِّ (1:2), not الْعَالَمِينَ (1:3)',
+    );
+
+    // 3. Real live session regression (Hud 11:22-23 vs An-Nahl 16:109-119):
+    //    Reciter says 11:22 with wrong final word "الْخَاسِرُونَ" instead of
+    //    "الْأَخْسَرُونَ" (11:22:6), then wrong next ayah "ثُمَّ إِنَّ رَبَّكَ لِلَّذِينَ
+    //    عَمِلُوا السُّوءَ بِجَهَالَةٍ" instead of 11:23 ("إِنَّ الَّذِينَ آمَنُوا...").
+    //    Must flag BOTH 11:22:6 (الْأَخْسَرُونَ) AND 11:23:0 (إِنَّ, first word of 11:23),
+    //    and must NOT off-by-1 flag 11:23:1 (الَّذِينَ).
+    final hud22 = toAbsoluteAyahOffset(10, 21); // 11:22
+    final hud23 = toAbsoluteAyahOffset(10, 22); // 11:23
+    final liveSteps = [
+      'ل', 'Aجa', 'رaمa', 'ءaنa', 'هu', 'مفi', 'لءAخ', 'iرaت', 'i', 'هuمu',
+      'لخA', 'سi', 'رUن', 'ثuمa', 'ءi', 'نaرa', 'بaكa', 'لiلa', 'ذIنa',
+      'عaم', 'iلu', 'سUء', 'aبi', 'جaه', 'Aلa', 'تi',
+    ];
+    final liveFollower = WordFollower(
+      ref,
+      tokens,
+      hintAyah: hud22,
+      enableMistakeDetection: true,
+    );
+    for (final step in liveSteps) {
+      liveFollower.push(phOf(step));
+    }
+    expect(
+      liveFollower.mistakes,
+      equals({
+        WordFollower.wordKey(hud22, 6),
+        WordFollower.wordKey(hud23, 0),
+      }),
+      reason: 'Must catch 11:22:6 (الْأَخْسَرُونَ) AND 11:23:0 (إِنَّ), not 11:23:1',
+    );
+
+    // 4. Instant detection on word completion (Run 1 chunking where `هuمu|ل`
+    //    crosses 2 words in one step): finishing "الْخَاسِرُونَ" flags 11:22:6
+    //    IMMEDIATELY on the final phoneme — zero pause or next-ayah delay!
+    final instantWrongSteps = [
+      'لA', 'جaرaم', 'aءa', 'نaهu', 'مفi', 'لءAخi', 'رaتi', 'هuمuل',
+      'خA', 'سiرU', 'نa',
+    ];
+    final instantWrongFollower = WordFollower(
+      ref,
+      tokens,
+      hintAyah: hud22,
+      enableMistakeDetection: true,
+    );
+    for (final step in instantWrongSteps) {
+      instantWrongFollower.push(phOf(step));
+    }
+    expect(
+      instantWrongFollower.mistakes,
+      equals({WordFollower.wordKey(hud22, 6)}),
+      reason: 'Must flag 11:22:6 IMMEDIATELY upon finishing الْخَاسِرُونَ',
+    );
+
+    final pauseCleanFollower = WordFollower(
+      ref,
+      tokens,
+      hintAyah: hud22,
+      enableMistakeDetection: true,
+    );
+    final clean1122 = [
+      for (int i = ref.ayahStart[hud22]; i < ref.ayahStart[hud23]; i++) ref.ph[i],
+    ];
+    for (int i = 0; i < clean1122.length; i += 4) {
+      pauseCleanFollower.push(
+        clean1122.sublist(i, (i + 4).clamp(0, clean1122.length)),
+      );
+    }
+    expect(pauseCleanFollower.verifyAtPause(), isFalse);
+    expect(pauseCleanFollower.mistakes, isEmpty);
+
+    // 5. Rhyming fa'il / fa'ul ayah-ending mutashabiha (Hud 11:26:10 أَلِيمٍ -> عَظِيمٍ):
+    //    Shares vowel pattern `a-I` and final `م`, differs on 2/3 root consonants.
+    final hud26 = toAbsoluteAyahOffset(10, 25); // 11:26
+    final (aleemStart, aleemEnd) = wordSpan(hud26, 10);
+    final aleemStream = <int>[
+      for (int i = ref.ayahStart[hud26]; i < aleemStart; i++) ref.ph[i],
+      ...phOf('عaظIم'),
+      for (int i = aleemEnd; i < ref.ayahStart[hud26 + 2]; i++) ref.ph[i],
+    ];
+    final aleemFollower = WordFollower(
+      ref,
+      tokens,
+      hintAyah: hud26,
+      enableMistakeDetection: true,
+    );
+    for (int i = 0; i < aleemStream.length; i += 4) {
+      aleemFollower.push(
+        aleemStream.sublist(i, (i + 4).clamp(0, aleemStream.length)),
+      );
+    }
+    expect(
+      aleemFollower.mistakes,
+      equals({WordFollower.wordKey(hud26, 10)}),
+      reason: 'Must catch rhyming fa-il swap أَلِيمٍ -> عَظِيمٍ (11:26:10)',
+    );
+  });
+
+  test('WordFollower does not loop back on repeated phrase + extra word in Hud 11:31', () {
+    final ref = Reference.buildFromText(phonemesText, tokens, surahStarts);
+    final tokenId = {for (int i = 0; i < tokens.length; i++) tokens[i]: i + 1};
+    List<int> phOf(String s) => [
+      for (final ch in s.runes.map(String.fromCharCode))
+        if (ch != '|') tokenId[ch]!,
+    ];
+
+    final hud31 = toAbsoluteAyahOffset(10, 30); // 11:31
+    // Real decoded chunks from reciting 11:31:0..10 (وَلَا أَقُولُ...),
+    // inserting extra `لَكُمْ` (mutashabiha from 6:50), then continuing `إِنِّي مَلَكٌ`.
+    final chunks = [
+      'وa',
+      'لA',
+      '|لaكu',
+      'م|عiں',
+      'دI|',
+      'خaزA',
+      'ءiنu',
+      '|لAه',
+      'i|وaل',
+      'A|ءaع',
+      'لaمu|ل',
+      'غaيبa',
+      '|وaل',
+      'A',
+      'ءa',
+      'قU',
+      'للu|',
+      'لaك',
+      'uم|',
+      'ءi',
+      'نI|',
+      'مa',
+      'لaك',
+    ];
+
+    final follower = WordFollower(
+      ref,
+      tokens,
+      hintAyah: hud31,
+      enableMistakeDetection: true,
+    );
+    bool loopedBackToStart = false;
+    for (final c in chunks) {
+      follower.push(phOf(c));
+      final cur = follower.current;
+      if (cur != null && cur.ayah == hud31 && cur.word <= 3 && follower.revealed.contains(WordFollower.wordKey(hud31, 10))) {
+        loopedBackToStart = true;
+      }
+    }
+    expect(
+      loopedBackToStart,
+      isFalse,
+      reason: 'Inserting extra لَكُمْ after repeated وَلَا أَقُولُ must not loop back to 11:31:2',
+    );
+    expect(follower.current, WordPos(hud31, 12));
+    expect(
+      follower.mistakes,
+      equals({WordFollower.wordKey(hud31, 10)}),
+      reason: 'Must flag word before extraneous لَكُمْ (11:31:10 أَقُولُ)',
+    );
+
+    // Genuine Hifz backtrack (actually restarting 11:31 from word 0 after 11:31:10)
+    // must still backtrack cleanly once fresh phonemes match the start.
+    final btChunks = [
+      'وaلA',
+      'ءaقUلu',
+      'لaكuم',
+      'عiںدI',
+    ];
+    for (final c in btChunks) {
+      follower.push(phOf(c));
+    }
+    expect(follower.current, WordPos(hud31, 3));
   });
 }

@@ -136,3 +136,17 @@ if(NOT CMAKE_BUILD_TYPE MATCHES "Debug")
   install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endif()
+
+# Native Tilawa C++ engine + host ONNX Runtime (if built via tool/build_onnxruntime.sh)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../native/tilawa_engine" tilawa_engine)
+set_target_properties(tilawa_engine PROPERTIES INSTALL_RPATH "$ORIGIN")
+install(TARGETS tilawa_engine
+  LIBRARY DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+  COMPONENT Runtime)
+
+set(ORT_HOST_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../.ort_cache/host/linux-x86_64/libonnxruntime.so")
+if(EXISTS "${ORT_HOST_LIB}")
+  install(FILES "${ORT_HOST_LIB}"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+endif()

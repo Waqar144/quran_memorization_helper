@@ -22,9 +22,11 @@ class MainActivity : FlutterActivity() {
   private lateinit var data: String
   private var pendingMicPermResult: MethodChannel.Result? = null
   private val audioCapture = AudioCapture()
+  private val audioPlayback = AudioPlayback()
 
   override fun onDestroy() {
     audioCapture.stop()
+    audioPlayback.stop()
     super.onDestroy()
   }
 
@@ -74,6 +76,21 @@ class MainActivity : FlutterActivity() {
         }
         "stopCapture" -> {
           audioCapture.stop()
+          callResult.success(null)
+        }
+        "playPcm16" -> {
+          val bytes = call.argument<ByteArray>("pcm")
+          if (bytes != null) {
+            audioPlayback.play(bytes) {
+              runOnUiThread {
+                audioChannel.invokeMethod("onPlaybackComplete", null)
+              }
+            }
+          }
+          callResult.success(null)
+        }
+        "stopPlayback" -> {
+          audioPlayback.stop()
           callResult.success(null)
         }
         else -> callResult.notImplemented()

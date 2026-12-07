@@ -7,6 +7,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
@@ -205,6 +206,117 @@ class AudioCapture {
       }
     } catch (_: Throwable) {
       null
+    }
+  }
+}
+
+/**
+ * Simple 16 kHz mono PCM16 clip player backed by Android's built-in AudioTrack
+ * (used for replaying per-mistake recitation clips in the review sheet).
+ */
+class AudioPlayback {
+  private val playing = AtomicBoolean(false)
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var thread: Thread? = null
+  private var track: AudioTrack? = null
+
+  fun play(pcmBytes: ByteArray, onComplete: () -> Unit) {
+    stop()
+    if (pcmBytes.size < 2) {
+      mainHandler.post(onComplete)
+      return
+    }
+    playing.set(true)
+
+    val minBuf = AudioTrack.getMinBufferSize(
+      16000,
+      AudioFormat.CHANNEL_OUT_MONO,
+      AudioFormat.ENCODING_PCM_16BIT,
+    )
+    val bufSize = maxOf(minBuf, 6400)
+    val audioTrack = AudioTrack.Builder()
+      .setAudioAttributes(
+        AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_MEDIA)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+          .build()
+      )
+      .setAudioFormat(
+        AudioFormat.Builder()
+          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+          .setSampleRate(16000)
+          .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+          .build()
+      )
+      .setBufferSizeInBytes(bufSize)
+      .setTransferMode(AudioTrack.MODE_STREAM)
+      .build()
+
+    track = audioTrack
+    val worker = Thread({
+      var completedNaturally = false
+      try {
+        audioTrack.play()
+        var off = 0
+        val chunk = 3200 // 100 ms
+        while (playing.get() && off < pcmBytes.size) {
+          val len = minOf(chunk, pcmBytes.size - off)
+          val written = audioTrack.write(pcmBytes, off, len)
+          if (written <= 0) break
+          off += written
+        }
+        if (playing.get() && off >= pcmBytes.size) {
+          // Wait briefly for hardware buffer to drain (~150 ms)
+          try {
+            Thread.sleep(150)
+          } catch (_: InterruptedException) {
+          }
+          completedNaturally = playing.get()
+        }
+      } catch (_: Throwable) {
+      } finally {
+        playing.set(false)
+        try {
+          if (audioTrack.playState == AudioTrack.PLAYSTATE_PLAYING) {
+            audioTrack.stop()
+          }
+        } catch (_: Throwable) {
+        }
+        try {
+          audioTrack.release()
+        } catch (_: Throwable) {
+        }
+        if (track === audioTrack) {
+          track = null
+        }
+        if (completedNaturally) {
+          mainHandler.post(onComplete)
+        }
+      }
+    }, "tilawa-playback")
+
+    thread = worker
+    worker.start()
+  }
+
+  fun stop() {
+    playing.set(false)
+    val tr = track
+    track = null
+    try {
+      tr?.pause()
+      tr?.flush()
+      tr?.stop()
+    } catch (_: Throwable) {
+    }
+    val t = thread
+    thread = null
+    if (t != null && t !== Thread.currentThread()) {
+      t.interrupt()
+      try {
+        t.join(500)
+      } catch (_: InterruptedException) {
+      }
     }
   }
 }

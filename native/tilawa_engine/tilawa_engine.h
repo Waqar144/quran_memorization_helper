@@ -91,6 +91,14 @@ TILAWA_EXPORT void tilawa_engine_get_stats(
     TilawaEngine* engine,
     TilawaEngineStats* out_stats);
 
+// Copies up to `max_samples` of the most recent 16 kHz mono PCM16 audio into
+// `out_pcm` in chronological order (for mistake review clip playback).
+// Returns the number of samples copied.
+TILAWA_EXPORT int32_t tilawa_engine_copy_recent_pcm16(
+    TilawaEngine* engine,
+    int32_t max_samples,
+    int16_t* out_pcm);
+
 #ifdef __cplusplus
 }
 #endif

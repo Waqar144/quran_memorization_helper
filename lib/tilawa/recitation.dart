@@ -13,6 +13,7 @@ import 'package:quran_memorization_helper/quran_data/fifteen_line_uthmani_layout
 import 'package:quran_memorization_helper/quran_data/page_layout_types.dart'
     as layout;
 import 'package:quran_memorization_helper/quran_data/para_bounds.dart';
+import 'package:quran_memorization_helper/quran_data/quran_text.dart';
 import 'package:quran_memorization_helper/quran_data/sixteen_line_indopak_layout.dart';
 import 'package:quran_memorization_helper/quran_data/surahs.dart';
 import 'package:quran_memorization_helper/quran_data/thirteen_line_indopak_layout.dart';
@@ -24,6 +25,57 @@ import 'package:quran_memorization_helper/tilawa/native_engine.dart';
 enum RecitationStatus { idle, loading, searching, following }
 
 enum WordDisplay { normal, hidden, current, hinted }
+
+/// A single word flagged during a recitation session (either as an
+/// auto-detected mistake or manually revealed via the Hint button), expressed
+/// in app Mushaf word numbering.
+class RecitationFlaggedWord {
+  final int ayahIdx;
+  final int wordIdx;
+  final bool isMistake;
+  final bool isHint;
+
+  /// Optional 16 kHz mono PCM16 audio clip (~4–5.5 s) recorded around the
+  /// moment this mistake was detected, for playback in the review sheet.
+  final Int16List? audioClip;
+
+  const RecitationFlaggedWord({
+    required this.ayahIdx,
+    required this.wordIdx,
+    required this.isMistake,
+    required this.isHint,
+    this.audioClip,
+  });
+
+  @override
+  bool operator ==(Object other) =>
+      other is RecitationFlaggedWord &&
+      other.ayahIdx == ayahIdx &&
+      other.wordIdx == wordIdx &&
+      other.isMistake == isMistake &&
+      other.isHint == isHint;
+
+  @override
+  int get hashCode => Object.hash(ayahIdx, wordIdx, isMistake, isHint);
+
+  @override
+  String toString() =>
+      'RecitationFlaggedWord(ayah: $ayahIdx, word: $wordIdx, mistake: $isMistake, hint: $isHint)';
+}
+
+/// Summary of session mistakes and manually hinted words captured when a
+/// recitation session ends. Presented for user review before anything is added
+/// to `ParaAyatModel`.
+class RecitationSessionSummary {
+  final List<RecitationFlaggedWord> items;
+
+  const RecitationSessionSummary(this.items);
+
+  bool get isEmpty => items.isEmpty;
+  bool get isNotEmpty => items.isNotEmpty;
+  int get mistakeCount => items.where((i) => i.isMistake).length;
+  int get hintCount => items.where((i) => i.isHint).length;
+}
 
 /// Handle returned by [Recitation.addRangeListener] for scoped line/page updates.
 class RecitationRangeSubscription {
@@ -67,6 +119,21 @@ class Recitation extends ChangeNotifier {
   /// Current matched word position; changes only when the matched word moves.
   final ValueNotifier<WordPos?> _currentWordNotifier = ValueNotifier(null);
   ValueListenable<WordPos?> get currentWordListenable => _currentWordNotifier;
+
+  /// Non-null when a finished recitation session had mistakes or hinted words
+  /// waiting for user review. Cleared via [consumePendingReview] or on new start.
+  final ValueNotifier<RecitationSessionSummary?> _pendingReviewNotifier =
+      ValueNotifier(null);
+  ValueListenable<RecitationSessionSummary?> get pendingReviewListenable =>
+      _pendingReviewNotifier;
+
+  RecitationSessionSummary? consumePendingReview() {
+    final s = _pendingReviewNotifier.value;
+    if (s != null) {
+      _pendingReviewNotifier.value = null;
+    }
+    return s;
+  }
 
   final List<RecitationRangeSubscription> _rangeListeners = [];
 
@@ -126,7 +193,16 @@ class Recitation extends ChangeNotifier {
   final ValueNotifier<int> debugTick = ValueNotifier(0);
 
   Timer? _samplesTimer;
+  Timer? _pauseVerifyTimer;
+  final Map<int, Int16List> _mistakeClips = {};
+  final List<Timer> _clipFollowupTimers = [];
   bool _micActive = false;
+  Process? _linuxMicProc;
+  StreamSubscription<List<int>>? _linuxMicSub;
+
+  static const int _maxMistakeClips = 30;
+  static const int _immediateClipSamples = 16000 * 4 + 8000; // 4.5s
+  static const int _followupClipSamples = 16000 * 5 + 8000; // 5.5s (~4.3s before + 1.2s after)
 
   void _setStatus(RecitationStatus s) {
     final wasActive = active;
@@ -192,6 +268,8 @@ class Recitation extends ChangeNotifier {
     );
     _lockStartKey = null;
     _currentWordNotifier.value = null;
+    _pendingReviewNotifier.value = null;
+    _clearMistakeClips();
     error = null;
     phonemes.clear();
     _engine!.start(onStep: _onNativeStep, vadEnabled: vadEnabled);
@@ -209,24 +287,87 @@ class Recitation extends ChangeNotifier {
       if (!granted) {
         throw 'No microphone permission';
       }
+      await _begin(hintAyah, hintEndAyah: hintEndAyah, vadEnabled: true);
+      try {
+        await NativeAudioCapture.start(
+          engineHandle: _engine!.handleAddress,
+          onInterrupted: (_) {
+            // Android already stopped AudioRecord when audio focus was lost;
+            // mirror that cleanly into the Dart engine + UI state.
+            _micActive = false;
+            stop();
+          },
+        );
+        _micActive = true;
+      } catch (e) {
+        await stop();
+        rethrow;
+      }
+    } else if (Platform.isLinux) {
+      await _begin(hintAyah, hintEndAyah: hintEndAyah, vadEnabled: true);
+      try {
+        final proc = await Process.start('parec', const [
+          '--raw',
+          '--format=s16le',
+          '--rate=16000',
+          '--channels=1',
+          '--latency-msec=20',
+          '--process-time-msec=20',
+        ]);
+        _linuxMicProc = proc;
+        int? carryByte;
+        _linuxMicSub = proc.stdout.listen(
+          (chunk) {
+            final eng = _engine;
+            if (!active || eng == null || chunk.isEmpty) return;
+            final int totalBytes = chunk.length + (carryByte != null ? 1 : 0);
+            final int sampleCount = totalBytes >> 1;
+            if (sampleCount == 0) {
+              carryByte = chunk[0];
+              return;
+            }
+            final pcm = Int16List(sampleCount);
+            int src = 0;
+            int dst = 0;
+            if (carryByte != null) {
+              final lo = carryByte!;
+              final hi = chunk[src++];
+              int v = lo | (hi << 8);
+              if (v >= 0x8000) v -= 0x10000;
+              pcm[dst++] = v;
+              carryByte = null;
+            }
+            while (dst < sampleCount) {
+              final lo = chunk[src++];
+              final hi = chunk[src++];
+              int v = lo | (hi << 8);
+              if (v >= 0x8000) v -= 0x10000;
+              pcm[dst++] = v;
+            }
+            if (src < chunk.length) {
+              carryByte = chunk[src];
+            }
+            eng.pushPcm16(pcm);
+          },
+          onError: (Object err) {
+            error = 'Linux mic error: $err';
+            stop();
+          },
+          onDone: () {
+            if (_linuxMicProc == proc) {
+              _linuxMicProc = null;
+              _linuxMicSub = null;
+              if (active) stop();
+            }
+          },
+        );
+        _micActive = true;
+      } catch (e) {
+        await stop();
+        rethrow;
+      }
     } else {
-      throw 'Microphone capture is only supported on Android';
-    }
-    await _begin(hintAyah, hintEndAyah: hintEndAyah, vadEnabled: true);
-    try {
-      await NativeAudioCapture.start(
-        engineHandle: _engine!.handleAddress,
-        onInterrupted: (_) {
-          // Android already stopped AudioRecord when audio focus was lost;
-          // mirror that cleanly into the Dart engine + UI state.
-          _micActive = false;
-          stop();
-        },
-      );
-      _micActive = true;
-    } catch (e) {
-      await stop();
-      rethrow;
+      throw 'Microphone capture is only supported on Android and Linux';
     }
   }
 
@@ -256,18 +397,131 @@ class Recitation extends ChangeNotifier {
     });
   }
 
-  Future<void> stop() async {
+  /// Builds a deduplicated, Quran-ordered summary of all mistakes and hinted
+  /// words from [follower], mapped into app Mushaf word indices.
+  static RecitationSessionSummary buildSessionSummary(
+    WordFollower follower, {
+    Map<int, Int16List>? clips,
+  }) {
+    final merged = <(int, int), (bool isMistake, bool isHint, Int16List? clip)>{};
+    final hasQuranText = QuranText.instance.ayahCount() > 0;
+
+    void record(int tilawaKey, {required bool isMistake, required bool isHint}) {
+      final ayah = tilawaKey ~/ 1000;
+      final tilawaWord = tilawaKey % 1000;
+      if (ayah < 0 || ayah >= 6236 || tilawaWord < 0) return;
+      final appWord = appWordIndex(ayah, tilawaWord);
+      if (hasQuranText &&
+          !QuranText.instance.ayahContainsWordIndex(ayah, appWord)) {
+        return;
+      }
+      final prev = merged[(ayah, appWord)];
+      final clip = prev?.$3 ?? clips?[tilawaKey];
+      merged[(ayah, appWord)] = (
+        (prev?.$1 ?? false) || isMistake,
+        (prev?.$2 ?? false) || isHint,
+        clip,
+      );
+    }
+
+    for (final k in follower.mistakes) {
+      record(k, isMistake: true, isHint: false);
+    }
+    for (final k in follower.hinted) {
+      record(k, isMistake: false, isHint: true);
+    }
+
+    final keys = merged.keys.toList()
+      ..sort((a, b) {
+        final c = a.$1.compareTo(b.$1);
+        return c != 0 ? c : a.$2.compareTo(b.$2);
+      });
+
+    return RecitationSessionSummary([
+      for (final key in keys)
+        RecitationFlaggedWord(
+          ayahIdx: key.$1,
+          wordIdx: key.$2,
+          isMistake: merged[key]!.$1,
+          isHint: merged[key]!.$2,
+          audioClip: merged[key]!.$3,
+        ),
+    ]);
+  }
+
+  void _clearMistakeClips() {
+    for (final t in _clipFollowupTimers) {
+      t.cancel();
+    }
+    _clipFollowupTimers.clear();
+    _mistakeClips.clear();
+  }
+
+  void _captureClipsForNewMistakes(Set<int> mistakes) {
+    final eng = _engine;
+    if (eng == null || mistakes.isEmpty) return;
+    for (final k in mistakes) {
+      if (_mistakeClips.containsKey(k)) continue;
+      if (_mistakeClips.length >= _maxMistakeClips) break;
+      final immediate = eng.copyRecentPcm16(_immediateClipSamples);
+      if (immediate.isEmpty) continue;
+      _mistakeClips[k] = immediate;
+      late final Timer t;
+      t = Timer(const Duration(milliseconds: 1200), () {
+        _clipFollowupTimers.remove(t);
+        final curEng = _engine;
+        final curFollower = _follower;
+        if (!active ||
+            curEng == null ||
+            curFollower == null ||
+            !curFollower.mistakes.contains(k)) {
+          return;
+        }
+        final extended = curEng.copyRecentPcm16(_followupClipSamples);
+        if (extended.isNotEmpty) {
+          _mistakeClips[k] = extended;
+        }
+      });
+      _clipFollowupTimers.add(t);
+    }
+  }
+
+  Future<RecitationSessionSummary?> stop({bool emitReview = true}) async {
     _samplesTimer?.cancel();
     _samplesTimer = null;
+    _pauseVerifyTimer?.cancel();
+    _pauseVerifyTimer = null;
     if (_micActive) {
       _micActive = false;
-      await NativeAudioCapture.stop();
+      if (Platform.isAndroid) {
+        await NativeAudioCapture.stop();
+      }
     }
+    final sub = _linuxMicSub;
+    _linuxMicSub = null;
+    await sub?.cancel();
+    final proc = _linuxMicProc;
+    _linuxMicProc = null;
+    proc?.kill();
     _engine?.stop();
+    final follower = _follower;
+    if (follower != null) {
+      follower.flushPendingVerification();
+      _captureClipsForNewMistakes(follower.mistakes);
+    }
+    final summary =
+        follower != null
+            ? buildSessionSummary(follower, clips: _mistakeClips)
+            : null;
+    _clearMistakeClips();
     _follower = null;
     _lockStartKey = null;
     _currentWordNotifier.value = null;
     if (status != RecitationStatus.idle) _setStatus(RecitationStatus.idle);
+    if (emitReview && summary != null && summary.isNotEmpty) {
+      _pendingReviewNotifier.value = summary;
+    }
+    return summary;
   }
 
   void _applyFollowerIds(List<int> ids) {
@@ -302,6 +556,8 @@ class Recitation extends ChangeNotifier {
     _follower = follower;
     _lockStartKey = null;
     _currentWordNotifier.value = null;
+    _pendingReviewNotifier.value = null;
+    _clearMistakeClips();
     error = null;
     _setStatus(RecitationStatus.searching);
   }
@@ -330,7 +586,27 @@ class Recitation extends ChangeNotifier {
       }
     }
 
+    final prevMistakeCount = f.mistakes.length;
     _applyFollowerIds(ids);
+    if (f.mistakes.length > prevMistakeCount) {
+      _captureClipsForNewMistakes(f.mistakes);
+    }
+
+    // Schedule a brief pause verification (~400ms of silence) so a mistake on
+    // the final word of an ayah highlights immediately when the reciter pauses
+    // instead of waiting until they start the next ayah.
+    if (ids.isNotEmpty && f.locked && f.enableMistakeDetection) {
+      _pauseVerifyTimer?.cancel();
+      _pauseVerifyTimer = Timer(const Duration(milliseconds: 400), () {
+        final curFollower = _follower;
+        if (!active || curFollower == null || !curFollower.locked) return;
+        if (curFollower.verifyAtPause()) {
+          _captureClipsForNewMistakes(curFollower.mistakes);
+          _notifyRangeListenersForKeys(curFollower.lastChangedKeys);
+          notifyListeners();
+        }
+      });
+    }
   }
 
   /// Manually reveals the next unrevealed word as a hint (shown in red) and
@@ -365,15 +641,15 @@ class Recitation extends ChangeNotifier {
     final f = _follower;
     if (!active || f == null) return WordDisplay.normal;
     final keys = tilawaKeys(ayah, word);
+    final isFlagged =
+        keys.any(f.hinted.contains) || keys.any(f.mistakes.contains);
     final pos = f.current;
     if (pos != null &&
         !pos.basmala &&
         keys.contains(WordFollower.wordKey(pos.ayah, pos.word))) {
-      return keys.any(f.hinted.contains)
-          ? WordDisplay.hinted
-          : WordDisplay.current;
+      return isFlagged ? WordDisplay.hinted : WordDisplay.current;
     }
-    if (keys.any(f.hinted.contains)) return WordDisplay.hinted;
+    if (isFlagged) return WordDisplay.hinted;
     if (!hideWords) return WordDisplay.normal;
     if (keys.any(f.revealed.contains)) return WordDisplay.normal;
     final start = _lockStartKey;
