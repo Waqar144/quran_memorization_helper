@@ -27,6 +27,38 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 }
 
+def ortJniLibsDir = project.hasProperty('ortJniLibsDir')
+    ? file(project.property('ortJniLibsDir'))
+    : (System.getenv('ORT_OUT_DIR')
+        ? file(System.getenv('ORT_OUT_DIR'))
+        : rootProject.file('../.ort_cache/jniLibs'))
+
+def resolveOrtAbis = {
+    if (project.hasProperty('ortAbis')) {
+        return project.property('ortAbis').toString()
+    }
+    def envAbis = System.getenv('ORT_ABIS')
+    if (envAbis != null && !envAbis.trim().isEmpty()) {
+        return envAbis.trim()
+    }
+    def targetPlatforms = project.findProperty('target-platform')
+    if (targetPlatforms != null && !targetPlatforms.toString().trim().isEmpty()) {
+        def map = [
+            'android-arm'  : 'armeabi-v7a',
+            'android-arm64': 'arm64-v8a',
+            'android-x64'  : 'x86_64',
+        ]
+        def abis = targetPlatforms.toString().split(',')
+            .collect { map[it.trim()] }
+            .findAll { it != null }
+            .unique()
+        if (!abis.isEmpty()) {
+            return abis.join(',')
+        }
+    }
+    return 'arm64-v8a,armeabi-v7a'
+}
+
 android {
     namespace "com.wqar.quran_mem_helper"
     compileSdkVersion flutter.compileSdkVersion
@@ -38,7 +70,10 @@ android {
     }
 
     sourceSets {
-        main.java.srcDirs += 'src/main/kotlin'
+        main {
+            java.srcDirs += 'src/main/kotlin'
+            jniLibs.srcDirs += [ortJniLibsDir]
+        }
     }
 
     defaultConfig {
@@ -96,7 +131,21 @@ flutter {
 }
 
 dependencies {
-    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.28.0'
+}
+
+tasks.register('buildOnnxRuntime', Exec) {
+    description = 'Build reduced-op 16 KB ELF-aligned libonnxruntime.so from source (cached in .ort_cache/)'
+    workingDir = rootProject.file('..')
+    commandLine 'bash', rootProject.file('../tool/build_onnxruntime.sh').absolutePath,
+        '--abis', resolveOrtAbis(),
+        '--android-api', flutter.minSdkVersion.toString(),
+        '--out-dir', ortJniLibsDir.absolutePath
+}
+
+tasks.configureEach { task ->
+    if (task.name.startsWith('merge') && task.name.endsWith('JniLibFolders')) {
+        task.dependsOn 'buildOnnxRuntime'
+    }
 }
 
 ext.abiCodes = ["armeabi-v7a": 1, "arm64-v8a": 2]
