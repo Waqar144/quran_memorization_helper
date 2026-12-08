@@ -89,7 +89,16 @@ class AudioCapture {
         while (running.get()) {
           directBuf.clear()
           val bytesRead = rec.read(directBuf, CHUNK_BYTES)
-          if (bytesRead <= 0) {
+          if (bytesRead < 0) {
+            if (running.getAndSet(false)) {
+              mainHandler.post {
+                abandonFocus()
+                onInterrupted?.invoke("audio_read_error_$bytesRead")
+              }
+            }
+            break
+          }
+          if (bytesRead == 0) {
             if (!running.get()) break
             continue
           }
