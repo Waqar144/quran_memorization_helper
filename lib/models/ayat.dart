@@ -137,7 +137,7 @@ class ParaAyatModel extends ChangeNotifier {
 
     if (grouped.isEmpty) return;
 
-    bool addedNew = false;
+    final List<Ayat> toAdd = [];
     for (final Ayat incoming in grouped.values) {
       final existingIdx = binarySearch(_ayats, incoming.ayahIdx);
       if (existingIdx != -1) {
@@ -149,12 +149,12 @@ class ParaAyatModel extends ChangeNotifier {
         }
         existing.markedWords.sort();
       } else {
-        _ayats.add(incoming);
-        addedNew = true;
+        toAdd.add(incoming);
       }
     }
 
-    if (addedNew) {
+    if (toAdd.isNotEmpty) {
+      _ayats.addAll(toAdd);
       _ayats.sort((Ayat a, Ayat b) {
         return a.ayahIdx - b.ayahIdx;
       });

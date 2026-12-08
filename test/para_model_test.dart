@@ -103,6 +103,23 @@ void main() {
     print("test add invalid ayah OK");
   });
 
+  test('ParaAyatModel addAyahs merges without duplicates when new ayahs sort before existing', () {
+    final m = ParaAyatModel();
+    m.addAyahs([
+      Ayat("", [0], ayahIdx: 100),
+    ]);
+    m.addAyahs([
+      Ayat("", [0], ayahIdx: 1),
+      Ayat("", [0], ayahIdx: 2),
+      Ayat("", [0], ayahIdx: 3),
+      Ayat("", [2], ayahIdx: 100),
+    ]);
+    m.timer?.cancel();
+
+    expect(m.ayahs.map((a) => a.ayahIdx).toList(), [1, 2, 3, 100]);
+    expect(m.ayahs.last.markedWords, [0, 2]);
+  });
+
   tearDownAll(() async {
     model.timer?.cancel();
     tempPath.dispose();
