@@ -37,7 +37,7 @@ const int _base = 40; // token ids are < 40
 /// first ayah is the basmala) and At-Tawbah.
 class Reference {
   final Uint8List ph;
-  final Int32List ayahOf;
+  final Uint16List ayahOf;
   final Int16List wordOf;
   final Uint8List isBasmala;
 
@@ -104,7 +104,7 @@ class Reference {
     final basmalaLine = lines[0];
     final maxLen = text.length + 114 * basmalaLine.length;
     final phBuf = Uint8List(maxLen);
-    final ayahBuf = Int32List(maxLen);
+    final ayahBuf = Uint16List(maxLen);
     final wordBuf = Int16List(maxLen);
     final isBBuf = Uint8List(maxLen);
     int len = 0;
