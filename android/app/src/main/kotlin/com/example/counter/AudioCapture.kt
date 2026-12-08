@@ -88,7 +88,7 @@ class AudioCapture {
         rec.startRecording()
         while (running.get()) {
           directBuf.clear()
-          val bytesRead = rec.read(directBuf, CHUNK_BYTES, AudioRecord.READ_BLOCKING)
+          val bytesRead = rec.read(directBuf, CHUNK_BYTES)
           if (bytesRead <= 0) {
             if (!running.get()) break
             continue
@@ -234,23 +234,35 @@ class AudioPlayback {
       AudioFormat.ENCODING_PCM_16BIT,
     )
     val bufSize = maxOf(minBuf, 6400)
-    val audioTrack = AudioTrack.Builder()
-      .setAudioAttributes(
-        AudioAttributes.Builder()
-          .setUsage(AudioAttributes.USAGE_MEDIA)
-          .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-          .build()
+    val audioTrack = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      AudioTrack.Builder()
+        .setAudioAttributes(
+          AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        )
+        .setAudioFormat(
+          AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(16000)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .build()
+        )
+        .setBufferSizeInBytes(bufSize)
+        .setTransferMode(AudioTrack.MODE_STREAM)
+        .build()
+    } else {
+      @Suppress("DEPRECATION")
+      AudioTrack(
+        AudioManager.STREAM_MUSIC,
+        16000,
+        AudioFormat.CHANNEL_OUT_MONO,
+        AudioFormat.ENCODING_PCM_16BIT,
+        bufSize,
+        AudioTrack.MODE_STREAM,
       )
-      .setAudioFormat(
-        AudioFormat.Builder()
-          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-          .setSampleRate(16000)
-          .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-          .build()
-      )
-      .setBufferSizeInBytes(bufSize)
-      .setTransferMode(AudioTrack.MODE_STREAM)
-      .build()
+    }
 
     track = audioTrack
     val worker = Thread({
