@@ -352,6 +352,7 @@ TILAWA_EXPORT TilawaEngine* tilawa_engine_create(
     const char* model_path,
     const char* manifest_json,
     const char* ort_lib_path,
+    const char* optimized_ort_path,
     int32_t num_threads,
     int32_t use_xnnpack,
     int32_t vad_enabled,
@@ -373,8 +374,16 @@ TILAWA_EXPORT TilawaEngine* tilawa_engine_create(
   engine->vad.SetEnabled(vad_enabled != 0);
 
   const std::string ort_path = ort_lib_path ? std::string(ort_lib_path) : std::string();
+  const std::string opt_ort_path =
+      optimized_ort_path ? std::string(optimized_ort_path) : std::string();
   if (!engine->runner.Init(
-          model_path, engine->manifest, ort_path, num_threads, use_xnnpack != 0, &err)) {
+          model_path,
+          engine->manifest,
+          ort_path,
+          opt_ort_path,
+          num_threads,
+          use_xnnpack != 0,
+          &err)) {
     CopyErr(err_buf, err_buf_len, err);
     delete engine;
     return nullptr;

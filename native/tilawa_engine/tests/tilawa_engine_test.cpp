@@ -265,7 +265,7 @@ bool TestVadAndPauses(const std::string& model_path,
 
   // Baseline without VAD and without pauses: record phonemes after split point (~20s into recording)
   TilawaEngine* eng_novad = tilawa_engine_create(
-      model_path.c_str(), manifest_json.c_str(), ort_lib_path.c_str(), 1, 0, 0, err, sizeof(err));
+      model_path.c_str(), manifest_json.c_str(), ort_lib_path.c_str(), nullptr, 1, 0, 0, err, sizeof(err));
   if (!eng_novad) {
     std::fprintf(stderr, "FAIL: create novad engine: %s\n", err);
     return false;
@@ -307,7 +307,7 @@ bool TestVadAndPauses(const std::string& model_path,
 
   // Now test with VAD enabled + synthetic low-noise pauses of 2s, 5s, 10s
   TilawaEngine* eng_vad = tilawa_engine_create(
-      model_path.c_str(), manifest_json.c_str(), ort_lib_path.c_str(), 1, 0, 1, err, sizeof(err));
+      model_path.c_str(), manifest_json.c_str(), ort_lib_path.c_str(), nullptr, 1, 0, 1, err, sizeof(err));
   if (!eng_vad) {
     std::fprintf(stderr, "FAIL: create vad engine: %s\n", err);
     return false;
@@ -377,7 +377,7 @@ bool TestWorkerThreadLifecycle(const std::string& model_path,
   auto samples = ReadWavPcm16(wav_path);
   char err[512] = {};
   TilawaEngine* eng = tilawa_engine_create(
-      model_path.c_str(), manifest_json.c_str(), ort_lib_path.c_str(), 1, 0, 0, err, sizeof(err));
+      model_path.c_str(), manifest_json.c_str(), ort_lib_path.c_str(), nullptr, 1, 0, 0, err, sizeof(err));
   if (!eng) {
     std::fprintf(stderr, "FAIL: create engine for worker test: %s\n", err);
     return false;
@@ -447,7 +447,7 @@ int main(int argc, char** argv) {
 
   char err[512] = {};
   TilawaEngine* eng = tilawa_engine_create(
-      model_path.c_str(), manifest_json.c_str(), ort_lib.c_str(), 1, 0, 0, err, sizeof(err));
+      model_path.c_str(), manifest_json.c_str(), ort_lib.c_str(), nullptr, 1, 0, 0, err, sizeof(err));
   if (!eng) {
     std::fprintf(stderr, "FAIL: tilawa_engine_create: %s\n", err);
     return 1;

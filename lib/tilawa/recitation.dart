@@ -245,16 +245,44 @@ class Recitation extends ChangeNotifier {
               : Reference.load(_manifest!.tokens, [
                 for (int s = 0; s < 114; s++) toAbsoluteAyahOffset(s, 0),
               ]);
-      final modelPath = (await ensureModelFile(manifestId: _manifest!.id)).path;
+      final plan = await resolveModelLoadPlan(manifestId: _manifest!.id);
 
       final modelSw = Stopwatch()..start();
-      _engine = await NativeTilawaEngine.create(
-        modelPath: modelPath,
-        manifestJson: _manifest!.rawJson,
-        numThreads: 1,
-        useXnnpack: false,
-        vadEnabled: true,
-      );
+      try {
+        _engine = await NativeTilawaEngine.create(
+          modelPath: plan.loadPath,
+          manifestJson: _manifest!.rawJson,
+          optimizedOrtPath: plan.saveOrtPath,
+          numThreads: 1,
+          useXnnpack: false,
+          vadEnabled: true,
+        );
+        if (plan.saveOrtPath != null) {
+          await markOptimizedModelReady(
+            manifestId: _manifest!.id,
+            cleanupOnnxFile: plan.cleanupOnnxFile,
+          );
+        }
+      } catch (_) {
+        if (plan.saveOrtPath != null) rethrow;
+        // Cached .ort failed (e.g. after an ORT upgrade); regenerate from .onnx.
+        await clearOptimizedModelCache();
+        final fallback = await resolveModelLoadPlan(manifestId: _manifest!.id);
+        _engine = await NativeTilawaEngine.create(
+          modelPath: fallback.loadPath,
+          manifestJson: _manifest!.rawJson,
+          optimizedOrtPath: fallback.saveOrtPath,
+          numThreads: 1,
+          useXnnpack: false,
+          vadEnabled: true,
+        );
+        if (fallback.saveOrtPath != null) {
+          await markOptimizedModelReady(
+            manifestId: _manifest!.id,
+            cleanupOnnxFile: fallback.cleanupOnnxFile,
+          );
+        }
+      }
       modelSw.stop();
       _reference = await refFuture;
       sw.stop();

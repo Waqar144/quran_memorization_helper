@@ -35,12 +35,16 @@ TILAWA_EXPORT void tilawa_free(void* ptr);
 // Returns 0 on success.
 TILAWA_EXPORT int32_t tilawa_init_dart_api(void* data);
 
-// Creates a new engine instance and loads the ONNX model + ping-pong state tensors.
-// `ort_lib_path` may be NULL or empty to auto-resolve libonnxruntime.so.
+// Creates a new engine instance and loads the ONNX/ORT model + ping-pong state tensors.
+// `ort_lib_path` may be NULL or empty to auto-resolve libonnxruntime.
+// `optimized_ort_path` may be NULL or empty; when non-empty and `model_path` is not
+// already a `.ort` file, ORT saves the device-optimized model to this path for fast
+// subsequent loads.
 TILAWA_EXPORT TilawaEngine* tilawa_engine_create(
     const char* model_path,
     const char* manifest_json,
     const char* ort_lib_path,
+    const char* optimized_ort_path,
     int32_t num_threads,
     int32_t use_xnnpack,
     int32_t vad_enabled,

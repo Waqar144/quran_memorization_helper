@@ -25,13 +25,18 @@ Future<Directory> tilawaDir() async {
 Future<File> modelFile() async =>
     File('${(await tilawaDir()).path}/model.onnx');
 
+Future<File> optimizedModelFile() async =>
+    File('${(await tilawaDir()).path}/model.ort');
+
+String _expectedStamp(String? manifestId) => '${manifestId ?? ''}:$kModelBytes';
+
 /// Ensures the bundled ONNX model is extracted to disk so ONNX Runtime can load
 /// it by path. Copies atomically once on first use (or if size / manifest id
 /// mismatches).
 Future<File> ensureModelFile({String? manifestId}) async {
   final f = await modelFile();
   final stampFile = File('${f.path}.stamp');
-  final expectedStamp = '${manifestId ?? ''}:$kModelBytes';
+  final expectedStamp = _expectedStamp(manifestId);
   if (f.existsSync() && f.lengthSync() == kModelBytes) {
     if (manifestId == null ||
         (stampFile.existsSync() &&
@@ -46,4 +51,69 @@ Future<File> ensureModelFile({String? manifestId}) async {
   await tmp.rename(f.path);
   await stampFile.writeAsString(expectedStamp, flush: true);
   return f;
+}
+
+/// Resolves whether to load a previously device-optimized `model.ort` cache or
+/// extract `model.onnx` and generate `model.ort` on first launch.
+Future<({String loadPath, String? saveOrtPath, File? cleanupOnnxFile})>
+resolveModelLoadPlan({required String manifestId}) async {
+  final dir = await tilawaDir();
+  final ortFile = File('${dir.path}/model.ort');
+  final ortStamp = File('${ortFile.path}.stamp');
+  final expected = _expectedStamp(manifestId);
+
+  if (ortFile.existsSync() &&
+      ortFile.lengthSync() > 0 &&
+      ortStamp.existsSync() &&
+      ortStamp.readAsStringSync() == expected) {
+    return (loadPath: ortFile.path, saveOrtPath: null, cleanupOnnxFile: null);
+  }
+
+  final onnxFile = await ensureModelFile(manifestId: manifestId);
+  // Don't delete a shared Linux dev model in ~/.local/share/tilawa-spike.
+  final home = Platform.environment['HOME'];
+  final isLinuxDevShared =
+      Platform.isLinux &&
+      home != null &&
+      dir.path == '$home/.local/share/tilawa-spike';
+  return (
+    loadPath: onnxFile.path,
+    saveOrtPath: ortFile.path,
+    cleanupOnnxFile: isLinuxDevShared ? null : onnxFile,
+  );
+}
+
+/// Writes the `.ort` validity stamp after ORT successfully saves `model.ort`,
+/// and removes the temporary extracted `model.onnx` so only one copy remains.
+Future<void> markOptimizedModelReady({
+  required String manifestId,
+  File? cleanupOnnxFile,
+}) async {
+  final ortFile = await optimizedModelFile();
+  if (!ortFile.existsSync() || ortFile.lengthSync() == 0) return;
+  final ortStamp = File('${ortFile.path}.stamp');
+  await ortStamp.writeAsString(_expectedStamp(manifestId), flush: true);
+  if (cleanupOnnxFile != null) {
+    try {
+      if (cleanupOnnxFile.existsSync()) await cleanupOnnxFile.delete();
+      final onnxStamp = File('${cleanupOnnxFile.path}.stamp');
+      if (onnxStamp.existsSync()) await onnxStamp.delete();
+    } catch (_) {
+      // Best-effort cleanup; ignore filesystem races.
+    }
+  }
+}
+
+/// Removes a cached `model.ort` (e.g. if an ORT upgrade makes it incompatible).
+Future<void> clearOptimizedModelCache() async {
+  final ortFile = await optimizedModelFile();
+  for (final f in [
+    ortFile,
+    File('${ortFile.path}.stamp'),
+    File('${ortFile.path}.part'),
+  ]) {
+    try {
+      if (f.existsSync()) await f.delete();
+    } catch (_) {}
+  }
 }

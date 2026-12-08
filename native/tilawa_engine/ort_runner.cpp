@@ -1,6 +1,7 @@
 #include "ort_runner.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
 #include <limits>
@@ -23,6 +24,11 @@ std::string ConsumeStatus(const OrtApi* api, OrtStatus* status) {
   std::string out = msg ? msg : "unknown ORT error";
   api->ReleaseStatus(status);
   return out;
+}
+
+bool EndsWith(const std::string& s, const char* suffix) {
+  const size_t slen = std::strlen(suffix);
+  return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
 }
 
 }  // namespace
@@ -81,6 +87,7 @@ void OrtRunner::Cleanup() {
 bool OrtRunner::Init(const std::string& model_path,
                      const ModelManifest& manifest,
                      const std::string& ort_lib_path,
+                     const std::string& optimized_ort_path,
                      int num_threads,
                      bool use_xnnpack,
                      std::string* err) {
@@ -170,11 +177,28 @@ bool OrtRunner::Init(const std::string& model_path,
     return false;
   }
 
+  const bool is_ort_model = EndsWith(model_path, ".ort");
+  const bool save_ort_cache = !is_ort_model && !optimized_ort_path.empty();
+  const std::string ort_tmp_path =
+      save_ort_cache ? (optimized_ort_path + ".part") : std::string();
+
   // Mobile power & latency tuning: zero thread-pool busy spinning, sequential execution.
   (void)ConsumeStatus(api_, api_->SetIntraOpNumThreads(opts_, num_threads_));
   (void)ConsumeStatus(api_, api_->SetInterOpNumThreads(opts_, 1));
   (void)ConsumeStatus(api_, api_->SetSessionExecutionMode(opts_, ORT_SEQUENTIAL));
-  (void)ConsumeStatus(api_, api_->SetSessionGraphOptimizationLevel(opts_, ORT_ENABLE_ALL));
+  if (is_ort_model) {
+    // Pre-optimized .ort cache generated on this device: skip graph optimization.
+    (void)ConsumeStatus(api_, api_->SetSessionGraphOptimizationLevel(opts_, ORT_DISABLE_ALL));
+    (void)ConsumeStatus(
+        api_, api_->AddSessionConfigEntry(opts_, "session.load_model_format", "ORT"));
+  } else {
+    (void)ConsumeStatus(api_, api_->SetSessionGraphOptimizationLevel(opts_, ORT_ENABLE_ALL));
+    if (save_ort_cache) {
+      (void)ConsumeStatus(
+          api_, api_->AddSessionConfigEntry(opts_, "session.save_model_format", "ORT"));
+      (void)ConsumeStatus(api_, api_->SetOptimizedModelFilePath(opts_, ort_tmp_path.c_str()));
+    }
+  }
   (void)ConsumeStatus(
       api_, api_->AddSessionConfigEntry(opts_, "session.intra_op.allow_spinning", "0"));
   (void)ConsumeStatus(
@@ -200,9 +224,17 @@ bool OrtRunner::Init(const std::string& model_path,
   // 3. Create Session
   st = api_->CreateSession(env_, model_path.c_str(), opts_, &session_);
   if (st) {
+    if (save_ort_cache) {
+      std::remove(ort_tmp_path.c_str());
+    }
     if (err) *err = "CreateSession: " + ConsumeStatus(api_, st);
     Cleanup();
     return false;
+  }
+  if (save_ort_cache) {
+    if (std::rename(ort_tmp_path.c_str(), optimized_ort_path.c_str()) != 0) {
+      std::remove(ort_tmp_path.c_str());
+    }
   }
 
   // 4. Create CPU memory info
@@ -444,6 +476,11 @@ int OrtRunner::Step(DecodedPhoneme* out_phonemes,
   }
 
   return emitted;
+}
+
+bool EndsWith(const std::string& s, const char* suffix) {
+  const size_t slen = std::strlen(suffix);
+  return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
 }
 
 }  // namespace tilawa

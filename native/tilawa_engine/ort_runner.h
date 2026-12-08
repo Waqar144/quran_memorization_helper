@@ -29,9 +29,13 @@ class OrtRunner {
 
   // Loads libonnxruntime via dlopen, creates OrtSession with mobile power settings,
   // and pre-allocates ping-pong state tensors.
+  // If `model_path` ends with ".ort", loads directly with optimizations disabled.
+  // Otherwise, if `optimized_ort_path` is non-empty, saves the optimized model in
+  // ORT format to `optimized_ort_path` (atomically via .part + rename).
   bool Init(const std::string& model_path,
             const ModelManifest& manifest,
             const std::string& ort_lib_path,
+            const std::string& optimized_ort_path,
             int num_threads,
             bool use_xnnpack,
             std::string* err);

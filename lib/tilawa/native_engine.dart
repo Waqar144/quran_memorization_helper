@@ -93,6 +93,7 @@ typedef _CreateNative =
       ffi.Pointer<ffi.Uint8> modelPath,
       ffi.Pointer<ffi.Uint8> manifestJson,
       ffi.Pointer<ffi.Uint8> ortLibPath,
+      ffi.Pointer<ffi.Uint8> optimizedOrtPath,
       ffi.Int32 numThreads,
       ffi.Int32 useXnnpack,
       ffi.Int32 vadEnabled,
@@ -104,6 +105,7 @@ typedef _CreateDart =
       ffi.Pointer<ffi.Uint8> modelPath,
       ffi.Pointer<ffi.Uint8> manifestJson,
       ffi.Pointer<ffi.Uint8> ortLibPath,
+      ffi.Pointer<ffi.Uint8> optimizedOrtPath,
       int numThreads,
       int useXnnpack,
       int vadEnabled,
@@ -318,6 +320,7 @@ class NativeTilawaEngine {
     bool useXnnpack = false,
     bool vadEnabled = true,
     String? ortLibPath,
+    String? optimizedOrtPath,
     String? engineLibPath,
   }) async {
     final b = _TilawaBindings.load(libPath: engineLibPath);
@@ -337,6 +340,10 @@ class NativeTilawaEngine {
           (ortLibPath != null && ortLibPath.isNotEmpty)
               ? bg.toCString(ortLibPath)
               : ffi.nullptr.cast<ffi.Uint8>();
+      final pOptOrt =
+          (optimizedOrtPath != null && optimizedOrtPath.isNotEmpty)
+              ? bg.toCString(optimizedOrtPath)
+              : ffi.nullptr.cast<ffi.Uint8>();
       const errLen = 512;
       final pErr = bg.alloc(errLen).cast<ffi.Uint8>();
       try {
@@ -344,6 +351,7 @@ class NativeTilawaEngine {
           pModel,
           pManifest,
           pOrt,
+          pOptOrt,
           numThreads,
           useXnnpack ? 1 : 0,
           vadEnabled ? 1 : 0,
@@ -360,6 +368,7 @@ class NativeTilawaEngine {
         bg.free(pModel.cast());
         bg.free(pManifest.cast());
         if (pOrt != ffi.nullptr) bg.free(pOrt.cast());
+        if (pOptOrt != ffi.nullptr) bg.free(pOptOrt.cast());
         bg.free(pErr.cast());
       }
     });
