@@ -245,7 +245,7 @@ class Recitation extends ChangeNotifier {
               : Reference.load(_manifest!.tokens, [
                 for (int s = 0; s < 114; s++) toAbsoluteAyahOffset(s, 0),
               ]);
-      final modelPath = (await ensureModelFile()).path;
+      final modelPath = (await ensureModelFile(manifestId: _manifest!.id)).path;
 
       final modelSw = Stopwatch()..start();
       _engine = await NativeTilawaEngine.create(

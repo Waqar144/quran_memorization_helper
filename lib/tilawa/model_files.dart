@@ -26,16 +26,24 @@ Future<File> modelFile() async =>
     File('${(await tilawaDir()).path}/model.onnx');
 
 /// Ensures the bundled ONNX model is extracted to disk so ONNX Runtime can load
-/// it by path. Copies atomically once on first use (or if size mismatches).
-Future<File> ensureModelFile() async {
+/// it by path. Copies atomically once on first use (or if size / manifest id
+/// mismatches).
+Future<File> ensureModelFile({String? manifestId}) async {
   final f = await modelFile();
+  final stampFile = File('${f.path}.stamp');
+  final expectedStamp = '${manifestId ?? ''}:$kModelBytes';
   if (f.existsSync() && f.lengthSync() == kModelBytes) {
-    return f;
+    if (manifestId == null ||
+        (stampFile.existsSync() &&
+            stampFile.readAsStringSync() == expectedStamp)) {
+      return f;
+    }
   }
   final data = await rootBundle.load(kModelAsset);
   final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
   final tmp = File('${f.path}.part');
   await tmp.writeAsBytes(bytes, flush: true);
   await tmp.rename(f.path);
+  await stampFile.writeAsString(expectedStamp, flush: true);
   return f;
 }
