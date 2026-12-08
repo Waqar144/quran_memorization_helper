@@ -14,9 +14,17 @@ class SpscFloatRing {
   static_assert((kCapacity & (kCapacity - 1)) == 0, "Capacity must be power of two");
 
  public:
+  // Only safe when both producer and consumer are stopped.
   void Reset() {
     read_pos_.store(0, std::memory_order_relaxed);
     write_pos_.store(0, std::memory_order_relaxed);
+  }
+
+  // Consumer-safe reset while producer may still be pushing: discards all
+  // currently buffered samples by advancing read_pos_ to write_pos_.
+  void DrainAll() {
+    const uint32_t w = write_pos_.load(std::memory_order_acquire);
+    read_pos_.store(w, std::memory_order_release);
   }
 
   uint32_t AvailableRead() const {

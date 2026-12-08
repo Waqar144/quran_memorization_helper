@@ -64,8 +64,9 @@ TILAWA_EXPORT void tilawa_engine_stop(TilawaEngine* engine);
 // Resets Fbank, VAD, feature ring, and ORT states (must not overlap with ProcessSync).
 TILAWA_EXPORT void tilawa_engine_reset(TilawaEngine* engine);
 
-// Lock-free producer APIs: push 16 kHz mono audio into SPSC ring and wake worker if needed.
-// Returns number of samples accepted into the ring buffer.
+// Producer APIs: push 16 kHz mono audio into SPSC ring (and rolling history
+// buffer) and wake worker if needed. Returns number of samples accepted into
+// the ring buffer.
 TILAWA_EXPORT int32_t tilawa_engine_push_pcm16(
     TilawaEngine* engine,
     const int16_t* pcm,

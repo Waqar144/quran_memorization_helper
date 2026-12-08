@@ -294,7 +294,8 @@ struct TilawaEngine {
 
     while (!stop_requested.load(std::memory_order_acquire)) {
       if (reset_requested.exchange(false, std::memory_order_acquire)) {
-        audio_ring.Reset();
+        audio_ring.DrainAll();
+        ResetHistory();
         ResetProcessingState();
       }
 
@@ -314,7 +315,8 @@ struct TilawaEngine {
 
       while (!stop_requested.load(std::memory_order_acquire)) {
         if (reset_requested.exchange(false, std::memory_order_acquire)) {
-          audio_ring.Reset();
+          audio_ring.DrainAll();
+          ResetHistory();
           ResetProcessingState();
           break;
         }
