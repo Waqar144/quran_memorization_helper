@@ -70,12 +70,12 @@ jobs:
           key: ort-android-${{ hashFiles('tool/ort_required_ops.config', 'tool/build_onnxruntime.sh') }}
 
       - name: Build ONNX Runtime from source
-        run: ./tool/build_onnxruntime.sh --abis arm64-v8a,armeabi-v7a
+        run: ./tool/build_onnxruntime.sh --abis arm64-v8a,armeabi-v7a,x86_64
 
       # Build Android Bundle release file
       - name: Build aab
         run: |
-          flutter build appbundle --release --target-platform=android-arm,android-arm64
+          flutter build appbundle --release --target-platform=android-arm,android-arm64,android-x64
 
       # Upload generated aab to project artifacts
       - name: Upload generated aab to the artifacts
@@ -87,7 +87,7 @@ jobs:
       # Build per-ABI release APKs for the GitHub release
       - name: Build apks
         run: |
-          flutter build apk --release --split-per-abi --target-platform=android-arm,android-arm64
+          flutter build apk --release --split-per-abi --target-platform=android-arm,android-arm64,android-x64
 
       # Create (or update) the GitHub release for the current pubspec version
       # and upload the APKs to it. The tag is the plain version (e.g. 1.8.3),
