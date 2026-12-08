@@ -272,7 +272,14 @@ class Recitation extends ChangeNotifier {
     _clearMistakeClips();
     error = null;
     phonemes.clear();
-    _engine!.start(onStep: _onNativeStep, vadEnabled: vadEnabled);
+    _engine!.start(
+      onStep: _onNativeStep,
+      onError: (msg) {
+        error = msg;
+        stop();
+      },
+      vadEnabled: vadEnabled,
+    );
     _setStatus(RecitationStatus.searching);
   }
 

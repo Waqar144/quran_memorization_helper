@@ -230,6 +230,9 @@ struct TilawaEngine {
         const int emitted = runner.Step(step_phonemes, kMaxStepPhonemes, &st, &err);
         if (emitted < 0) {
           ctx->had_error = true;
+          if (ctx->post_to_dart) {
+            PostStepToDart(fbank_us_per_step, gather_us, st.ort_run_us, st.ctc_us, -1);
+          }
           return;
         }
         feat_read = (feat_read + shift) & kFeatRingMask;
@@ -264,8 +267,9 @@ struct TilawaEngine {
     payload[2] = ort_us;
     payload[3] = ctc_us;
     payload[4] = vad.active() ? 1 : 0;
-    payload[5] = emitted;
-    for (int i = 0; i < emitted; ++i) {
+    const int n_ph = emitted > 0 ? emitted : 0;
+    payload[5] = emitted;  // negative value signals a native worker error
+    for (int i = 0; i < n_ph; ++i) {
       payload[6 + 2 * i] = step_phonemes[i].id;
       payload[6 + 2 * i + 1] = step_phonemes[i].frame;
     }
@@ -273,7 +277,7 @@ struct TilawaEngine {
     Dart_CObject obj;
     obj.type = Dart_CObject_kTypedData;
     obj.value.as_typed_data.type = Dart_TypedData_kInt64;
-    obj.value.as_typed_data.length = 6 + 2 * emitted;
+    obj.value.as_typed_data.length = 6 + 2 * n_ph;
     obj.value.as_typed_data.values = reinterpret_cast<const uint8_t*>(payload);
     Dart_PostCObject_DL(dart_port, &obj);
   }

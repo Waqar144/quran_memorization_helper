@@ -367,6 +367,7 @@ class NativeTilawaEngine {
   /// Starts the C++ worker thread and routes decoded steps to [onStep].
   void start({
     required void Function(NativeStepEvent event) onStep,
+    void Function(String error)? onError,
     bool vadEnabled = true,
   }) {
     if (_handle == ffi.nullptr) throw StateError('Engine disposed');
@@ -377,6 +378,10 @@ class NativeTilawaEngine {
     _portSub = port.listen((dynamic msg) {
       if (msg is! Int64List || msg.length < 6) return;
       final n = msg[5];
+      if (n < 0) {
+        onError?.call('Recitation engine inference failed');
+        return;
+      }
       final phonemes =
           n > 0
               ? List<Phoneme>.generate(
