@@ -286,7 +286,7 @@ struct TilawaEngine {
     ctx.self = this;
     ctx.post_to_dart = true;
 
-    while (true) {
+    while (!stop_requested.load(std::memory_order_acquire)) {
       if (reset_requested.exchange(false, std::memory_order_acquire)) {
         audio_ring.Reset();
         ResetProcessingState();
