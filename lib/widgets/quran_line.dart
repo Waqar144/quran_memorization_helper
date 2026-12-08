@@ -20,6 +20,7 @@ class QuranLineWord {
   final Color? backgroundColor;
   final bool spaceBefore;
   final bool spaceAfter;
+  final bool hidden;
 
   const QuranLineWord({
     required this.text,
@@ -30,6 +31,7 @@ class QuranLineWord {
     this.backgroundColor,
     this.spaceBefore = false,
     this.spaceAfter = false,
+    this.hidden = false,
   });
 
   bool get isInteractive =>
@@ -49,7 +51,8 @@ class QuranLineWord {
           textColor == other.textColor &&
           backgroundColor == other.backgroundColor &&
           spaceBefore == other.spaceBefore &&
-          spaceAfter == other.spaceAfter;
+          spaceAfter == other.spaceAfter &&
+          hidden == other.hidden;
 
   @override
   int get hashCode => Object.hash(
@@ -61,6 +64,7 @@ class QuranLineWord {
     backgroundColor,
     spaceBefore,
     spaceAfter,
+    hidden,
   );
 }
 
@@ -644,9 +648,11 @@ class RenderQuranLine extends RenderBox {
       i = end + 1;
     }
 
-    // Pass 2: paint shaped glyphs.
+    // Pass 2: paint shaped glyphs (skip hidden words while preserving layout).
     for (int j = 0; j < n; j++) {
-      _painters[j].painter.paint(canvas, Offset(_wordX[j], _wordY[j]));
+      if (!_words[j].hidden) {
+        _painters[j].painter.paint(canvas, Offset(_wordX[j], _wordY[j]));
+      }
     }
 
     canvas.restore();

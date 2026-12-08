@@ -1849,10 +1849,11 @@ class _RecitationQuranLineState extends State<_RecitationQuranLine> {
           ayahIndex: w.ayahIndex,
           wordIndex: w.wordIndex,
           kind: w.kind,
-          textColor: Colors.transparent,
+          textColor: w.textColor,
           backgroundColor: null,
           spaceBefore: w.spaceBefore,
           spaceAfter: w.spaceAfter,
+          hidden: true,
         ),
       };
     }, growable: false);
