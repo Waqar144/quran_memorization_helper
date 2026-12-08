@@ -57,7 +57,7 @@ jobs:
         run: flutter pub get
 
       - name: 📉 Run all app tests
-        run: flutter test --concurrency=1
+        run: flutter test --run-skipped
 
       # Build (or restore cached) reduced-op libonnxruntime.so from source
       - name: Install native build dependencies
