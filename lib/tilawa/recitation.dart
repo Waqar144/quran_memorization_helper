@@ -5,7 +5,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:quran_memorization_helper/models/settings.dart';
 import 'package:quran_memorization_helper/quran_data/fifteen_line_indopak_layout.dart';
@@ -637,7 +637,8 @@ class Recitation extends ChangeNotifier {
     final foreignId = m.foreignId;
     final ids = <int>[];
     for (final p in ev.phonemes) {
-      if (p.id >= 1 && p.id <= tokens.length) {
+      if (kDebugMode && p.id >= 1 && p.id <= tokens.length) {
+        if (phonemes.length >= 4096) phonemes.clear();
         phonemes.write(tokens[p.id - 1]);
       }
       if (p.id != wbId && p.id != foreignId) {
