@@ -177,6 +177,8 @@ class Recitation extends ChangeNotifier {
   ModelManifest? _manifest;
   NativeTilawaEngine? _engine;
   Reference? _reference;
+  Future<void>? _loadFuture;
+  int _sessionGen = 0;
   String? loadInfo;
 
   WordFollower? _follower;
@@ -214,8 +216,18 @@ class Recitation extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _ensureLoaded() async {
-    if (_engine != null && _reference != null) return;
+  Future<void> _ensureLoaded() {
+    if (_engine != null && _reference != null) return Future.value();
+    final pending = _loadFuture;
+    if (pending != null) return pending;
+    final future = _doLoad();
+    _loadFuture = future;
+    return future.whenComplete(() {
+      if (_loadFuture == future) _loadFuture = null;
+    });
+  }
+
+  Future<void> _doLoad() async {
     _setStatus(RecitationStatus.loading);
     try {
       final sw = Stopwatch()..start();
@@ -248,17 +260,21 @@ class Recitation extends ChangeNotifier {
     } catch (_) {
       _engine?.dispose();
       _engine = null;
-      _setStatus(RecitationStatus.idle);
+      if (status == RecitationStatus.loading) {
+        _setStatus(RecitationStatus.idle);
+      }
       rethrow;
     }
   }
 
-  Future<void> _begin(
+  Future<bool> _begin(
     int hintAyah, {
+    required int sessionGen,
     int? hintEndAyah,
     bool vadEnabled = true,
   }) async {
     await _ensureLoaded();
+    if (sessionGen != _sessionGen) return false;
     _follower = WordFollower(
       _reference!,
       _manifest!.tokens,
@@ -281,20 +297,30 @@ class Recitation extends ChangeNotifier {
       vadEnabled: vadEnabled,
     );
     _setStatus(RecitationStatus.searching);
+    return true;
   }
 
   /// Starts listening to the microphone. Throws if there's no permission or the model can't load.
   Future<void> startMic({required int hintAyah, int? hintEndAyah}) async {
-    if (active) return;
+    if (active || status == RecitationStatus.loading) return;
+    final gen = ++_sessionGen;
     if (Platform.isAndroid) {
       var granted = await NativeAudioCapture.hasPermission();
+      if (gen != _sessionGen) return;
       if (!granted) {
         granted = await NativeAudioCapture.requestPermission();
+        if (gen != _sessionGen) return;
       }
       if (!granted) {
         throw 'No microphone permission';
       }
-      await _begin(hintAyah, hintEndAyah: hintEndAyah, vadEnabled: true);
+      final started = await _begin(
+        hintAyah,
+        sessionGen: gen,
+        hintEndAyah: hintEndAyah,
+        vadEnabled: true,
+      );
+      if (!started || gen != _sessionGen) return;
       try {
         await NativeAudioCapture.start(
           engineHandle: _engine!.handleAddress,
@@ -305,13 +331,23 @@ class Recitation extends ChangeNotifier {
             stop();
           },
         );
+        if (gen != _sessionGen) {
+          await NativeAudioCapture.stop();
+          return;
+        }
         _micActive = true;
       } catch (e) {
-        await stop();
+        if (gen == _sessionGen) await stop();
         rethrow;
       }
     } else if (Platform.isLinux) {
-      await _begin(hintAyah, hintEndAyah: hintEndAyah, vadEnabled: true);
+      final started = await _begin(
+        hintAyah,
+        sessionGen: gen,
+        hintEndAyah: hintEndAyah,
+        vadEnabled: true,
+      );
+      if (!started || gen != _sessionGen) return;
       try {
         final proc = await Process.start('parec', const [
           '--raw',
@@ -321,6 +357,10 @@ class Recitation extends ChangeNotifier {
           '--latency-msec=20',
           '--process-time-msec=20',
         ]);
+        if (gen != _sessionGen) {
+          proc.kill();
+          return;
+        }
         _linuxMicProc = proc;
         int? carryByte;
         _linuxMicSub = proc.stdout.listen(
@@ -370,7 +410,7 @@ class Recitation extends ChangeNotifier {
         );
         _micActive = true;
       } catch (e) {
-        await stop();
+        if (gen == _sessionGen) await stop();
         rethrow;
       }
     } else {
@@ -385,8 +425,15 @@ class Recitation extends ChangeNotifier {
     int? hintEndAyah,
     bool vadEnabled = false,
   }) async {
-    if (active) return;
-    await _begin(hintAyah, hintEndAyah: hintEndAyah, vadEnabled: vadEnabled);
+    if (active || status == RecitationStatus.loading) return;
+    final gen = ++_sessionGen;
+    final started = await _begin(
+      hintAyah,
+      sessionGen: gen,
+      hintEndAyah: hintEndAyah,
+      vadEnabled: vadEnabled,
+    );
+    if (!started || gen != _sessionGen) return;
     int off = 0;
     _samplesTimer = Timer.periodic(const Duration(milliseconds: 40), (t) {
       if (!active || _engine == null) {
@@ -494,6 +541,7 @@ class Recitation extends ChangeNotifier {
   }
 
   Future<RecitationSessionSummary?> stop({bool emitReview = true}) async {
+    _sessionGen++;
     _samplesTimer?.cancel();
     _samplesTimer = null;
     _pauseVerifyTimer?.cancel();
