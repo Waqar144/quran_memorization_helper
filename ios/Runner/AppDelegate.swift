@@ -1,4 +1,5 @@
 import Flutter
+import TilawaEngine
 import UIKit
 
 @main
@@ -12,5 +13,8 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "TilawaAudioPlugin") {
+      TilawaAudioPlugin.register(with: registrar)
+    }
   }
 }

@@ -242,6 +242,14 @@ class _TilawaBindings {
       lib = ffi.DynamicLibrary.open(libPath);
     } else if (Platform.isAndroid) {
       lib = ffi.DynamicLibrary.open('libtilawa_engine.so');
+    } else if (Platform.isIOS) {
+      ffi.DynamicLibrary? opened;
+      try {
+        opened = ffi.DynamicLibrary.open('TilawaEngine.framework/TilawaEngine');
+      } catch (_) {
+        opened = ffi.DynamicLibrary.process();
+      }
+      lib = opened;
     } else if (Platform.isLinux) {
       lib = ffi.DynamicLibrary.open('libtilawa_engine.so');
     } else {
@@ -547,13 +555,15 @@ class NativeAudioCapture {
     });
   }
 
+  static bool get _isMobileNative => Platform.isAndroid || Platform.isIOS;
+
   static Future<bool> hasPermission() async {
-    if (!Platform.isAndroid) return false;
+    if (!_isMobileNative) return false;
     return (await _channel.invokeMethod<bool>('hasPermission')) ?? false;
   }
 
   static Future<bool> requestPermission() async {
-    if (!Platform.isAndroid) return false;
+    if (!_isMobileNative) return false;
     return (await _channel.invokeMethod<bool>('requestPermission')) ?? false;
   }
 
@@ -561,8 +571,10 @@ class NativeAudioCapture {
     required int engineHandle,
     void Function(String reason)? onInterrupted,
   }) async {
-    if (!Platform.isAndroid) {
-      throw UnsupportedError('Native mic capture is only implemented on Android');
+    if (!_isMobileNative) {
+      throw UnsupportedError(
+        'Native mic capture is only implemented on Android and iOS',
+      );
     }
     _ensureHandler();
     _onInterrupted = onInterrupted;
@@ -573,7 +585,7 @@ class NativeAudioCapture {
 
   static Future<void> stop() async {
     _onInterrupted = null;
-    if (!Platform.isAndroid) return;
+    if (!_isMobileNative) return;
     await _channel.invokeMethod<void>('stopCapture');
   }
 }
@@ -598,7 +610,7 @@ class NativeAudioPlayback {
     final bytes = Uint8List.fromList(
       samples.buffer.asUint8List(samples.offsetInBytes, samples.lengthInBytes),
     );
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid || Platform.isIOS) {
       NativeAudioCapture._ensureHandler();
       NativeAudioCapture._onPlaybackComplete = () {
         if (gen == _playGeneration) onComplete?.call();
@@ -636,7 +648,7 @@ class NativeAudioPlayback {
   static Future<void> stop() async {
     _playGeneration++;
     NativeAudioCapture._onPlaybackComplete = null;
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid || Platform.isIOS) {
       await NativeAudioCapture._channel.invokeMethod<void>('stopPlayback');
     } else if (Platform.isLinux) {
       final p = _linuxPlayProc;

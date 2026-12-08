@@ -285,6 +285,8 @@ struct TilawaEngine {
   void WorkerLoop() {
 #if defined(__ANDROID__) || defined(__linux__)
     pthread_setname_np(pthread_self(), "tilawa-worker");
+#elif defined(__APPLE__)
+    pthread_setname_np("tilawa-worker");
 #endif
     EmitContext ctx{};
     ctx.self = this;

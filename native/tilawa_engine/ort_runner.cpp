@@ -89,7 +89,35 @@ bool OrtRunner::Init(const std::string& model_path,
   num_threads_ = num_threads > 0 ? num_threads : 1;
   using_xnnpack_ = false;
 
-  // 1. Dynamically load libonnxruntime
+  // 1. Resolve OrtGetApiBase (linked framework on Apple, dlopen on Android/Linux)
+  using GetApiBaseFn = const OrtApiBase* (*)(void);
+  GetApiBaseFn get_api_base = nullptr;
+
+#ifdef __APPLE__
+  if (!ort_lib_path.empty()) {
+    dl_handle_ = dlopen(ort_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (dl_handle_) {
+      get_api_base = reinterpret_cast<GetApiBaseFn>(dlsym(dl_handle_, "OrtGetApiBase"));
+    }
+  }
+  if (!get_api_base) {
+    get_api_base = reinterpret_cast<GetApiBaseFn>(dlsym(RTLD_DEFAULT, "OrtGetApiBase"));
+  }
+  if (!get_api_base) {
+    dl_handle_ = dlopen("onnxruntime.framework/onnxruntime", RTLD_NOW | RTLD_LOCAL);
+    if (dl_handle_) {
+      get_api_base = reinterpret_cast<GetApiBaseFn>(dlsym(dl_handle_, "OrtGetApiBase"));
+    }
+  }
+  if (!get_api_base) {
+    if (err) {
+      const char* dlerr = dlerror();
+      *err = std::string("resolve OrtGetApiBase failed: ") + (dlerr ? dlerr : "unknown");
+    }
+    Cleanup();
+    return false;
+  }
+#else
   auto try_open = [](const char* path) -> void* {
     return dlopen(path, RTLD_NOW | RTLD_LOCAL);
   };
@@ -106,13 +134,13 @@ bool OrtRunner::Init(const std::string& model_path,
     return false;
   }
 
-  using GetApiBaseFn = const OrtApiBase* (*)(void);
-  auto get_api_base = reinterpret_cast<GetApiBaseFn>(dlsym(dl_handle_, "OrtGetApiBase"));
+  get_api_base = reinterpret_cast<GetApiBaseFn>(dlsym(dl_handle_, "OrtGetApiBase"));
   if (!get_api_base) {
     if (err) *err = "dlsym OrtGetApiBase failed";
     Cleanup();
     return false;
   }
+#endif
 
   const OrtApiBase* base = get_api_base();
   if (!base) {

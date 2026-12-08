@@ -490,7 +490,7 @@ class MainPageState extends State<MainPage>
 
   List<Widget> _appBarActions() {
     return [
-      _recitationButton(),
+      if (Recitation.isSupported) _recitationButton(),
       IconButton(
         tooltip: "Index",
         icon: const Icon(Icons.toc),

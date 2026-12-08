@@ -89,6 +89,10 @@ class Recitation extends ChangeNotifier {
   static final Recitation instance = Recitation._();
   Recitation._();
 
+  /// Whether native recitation following is supported on the current platform.
+  static bool get isSupported =>
+      Platform.isAndroid || Platform.isIOS || Platform.isLinux;
+
   final ValueNotifier<RecitationStatus> _statusNotifier = ValueNotifier(
     RecitationStatus.idle,
   );
@@ -304,7 +308,7 @@ class Recitation extends ChangeNotifier {
   Future<void> startMic({required int hintAyah, int? hintEndAyah}) async {
     if (active || status == RecitationStatus.loading) return;
     final gen = ++_sessionGen;
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid || Platform.isIOS) {
       var granted = await NativeAudioCapture.hasPermission();
       if (gen != _sessionGen) return;
       if (!granted) {
@@ -414,7 +418,7 @@ class Recitation extends ChangeNotifier {
         rethrow;
       }
     } else {
-      throw 'Microphone capture is only supported on Android and Linux';
+      throw 'Microphone capture is only supported on Android, iOS, and Linux';
     }
   }
 
@@ -548,7 +552,7 @@ class Recitation extends ChangeNotifier {
     _pauseVerifyTimer = null;
     if (_micActive) {
       _micActive = false;
-      if (Platform.isAndroid) {
+      if (Platform.isAndroid || Platform.isIOS) {
         await NativeAudioCapture.stop();
       }
     }
