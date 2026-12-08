@@ -748,10 +748,9 @@ class WordFollower {
   /// verification once the reciter is ~1–2 words (`_verifyLookahead` phonemes)
   /// past each word, flagging skipped or substituted words in [mistakes].
   ///
-  /// When a single forward jump skips more than [_maxVerifyGapWords] words
-  /// (e.g. accidentally skipping an entire ayah or a large phrase mid-ayah),
-  /// flags the first skipped word of each skipped ayah rather than spamming
-  /// every individual word in the gap.
+  /// When a single forward jump skips more than [_maxVerifyGapWords] words,
+  /// clears the pending verification queue instead of verifying across the gap
+  /// (larger skips are handled by stall detection).
   void _enqueueAndVerifyPassedWords(
     int prevPos,
     int end, {
