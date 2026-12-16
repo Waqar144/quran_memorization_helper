@@ -77,6 +77,19 @@ class RecitationSessionSummary {
   int get hintCount => items.where((i) => i.isHint).length;
 }
 
+/// Shared loaded native engine, phoneme 5-gram reference index, and manifest.
+class TilawaRuntimeResources {
+  final NativeTilawaEngine engine;
+  final Reference reference;
+  final ModelManifest manifest;
+
+  const TilawaRuntimeResources({
+    required this.engine,
+    required this.reference,
+    required this.manifest,
+  });
+}
+
 /// Handle returned by [Recitation.addRangeListener] for scoped line/page updates.
 class RecitationRangeSubscription {
   final int minKey;
@@ -202,9 +215,7 @@ class Recitation extends ChangeNotifier {
   Timer? _pauseVerifyTimer;
   final Map<int, Int16List> _mistakeClips = {};
   final List<Timer> _clipFollowupTimers = [];
-  bool _micActive = false;
-  Process? _linuxMicProc;
-  StreamSubscription<List<int>>? _linuxMicSub;
+  final TilawaMicSession _mic = TilawaMicSession();
 
   static const int _maxMistakeClips = 30;
   static const int _immediateClipSamples = 16000 * 4 + 8000; // 4.5s
@@ -220,8 +231,21 @@ class Recitation extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Ensures the native Tilawa engine, 5-gram [Reference], and [ModelManifest]
+  /// are loaded in memory (reused across recitation following and voice search).
+  Future<TilawaRuntimeResources> ensureRuntimeResources() async {
+    await _ensureLoaded();
+    return TilawaRuntimeResources(
+      engine: _engine!,
+      reference: _reference!,
+      manifest: _manifest!,
+    );
+  }
+
   Future<void> _ensureLoaded() {
-    if (_engine != null && _reference != null) return Future.value();
+    if (_engine != null && _reference != null && _manifest != null) {
+      return Future.value();
+    }
     final pending = _loadFuture;
     if (pending != null) return pending;
     final future = _doLoad();
@@ -232,7 +256,6 @@ class Recitation extends ChangeNotifier {
   }
 
   Future<void> _doLoad() async {
-    _setStatus(RecitationStatus.loading);
     try {
       final sw = Stopwatch()..start();
       _manifest ??= await ModelManifest.loadLite();
@@ -292,9 +315,6 @@ class Recitation extends ChangeNotifier {
     } catch (_) {
       _engine?.dispose();
       _engine = null;
-      if (status == RecitationStatus.loading) {
-        _setStatus(RecitationStatus.idle);
-      }
       rethrow;
     }
   }
@@ -305,8 +325,23 @@ class Recitation extends ChangeNotifier {
     int? hintEndAyah,
     bool vadEnabled = true,
   }) async {
-    await _ensureLoaded();
-    if (sessionGen != _sessionGen) return false;
+    if (_engine == null || _reference == null || _manifest == null) {
+      _setStatus(RecitationStatus.loading);
+    }
+    try {
+      await _ensureLoaded();
+    } catch (_) {
+      if (status == RecitationStatus.loading) {
+        _setStatus(RecitationStatus.idle);
+      }
+      rethrow;
+    }
+    if (sessionGen != _sessionGen) {
+      if (status == RecitationStatus.loading) {
+        _setStatus(RecitationStatus.idle);
+      }
+      return false;
+    }
     _follower = WordFollower(
       _reference!,
       _manifest!.tokens,
@@ -336,117 +371,30 @@ class Recitation extends ChangeNotifier {
   Future<void> startMic({required int hintAyah, int? hintEndAyah}) async {
     if (active || status == RecitationStatus.loading) return;
     final gen = ++_sessionGen;
-    if (Platform.isAndroid || Platform.isIOS) {
-      var granted = await NativeAudioCapture.hasPermission();
-      if (gen != _sessionGen) return;
-      if (!granted) {
-        granted = await NativeAudioCapture.requestPermission();
-        if (gen != _sessionGen) return;
-      }
-      if (!granted) {
-        throw 'No microphone permission';
-      }
-      final started = await _begin(
-        hintAyah,
-        sessionGen: gen,
-        hintEndAyah: hintEndAyah,
-        vadEnabled: true,
+    await TilawaMicSession.ensurePermission();
+    if (gen != _sessionGen) return;
+    final started = await _begin(
+      hintAyah,
+      sessionGen: gen,
+      hintEndAyah: hintEndAyah,
+      vadEnabled: true,
+    );
+    if (!started || gen != _sessionGen) return;
+    try {
+      await _mic.start(
+        engine: _engine!,
+        shouldContinue: () => active && gen == _sessionGen,
+        onInterrupted: (_) {
+          stop();
+        },
+        onError: (msg) {
+          error = msg;
+          stop();
+        },
       );
-      if (!started || gen != _sessionGen) return;
-      try {
-        await NativeAudioCapture.start(
-          engineHandle: _engine!.handleAddress,
-          onInterrupted: (_) {
-            // Android already stopped AudioRecord when audio focus was lost;
-            // mirror that cleanly into the Dart engine + UI state.
-            _micActive = false;
-            stop();
-          },
-        );
-        if (gen != _sessionGen) {
-          await NativeAudioCapture.stop();
-          return;
-        }
-        _micActive = true;
-      } catch (e) {
-        if (gen == _sessionGen) await stop();
-        rethrow;
-      }
-    } else if (Platform.isLinux) {
-      final started = await _begin(
-        hintAyah,
-        sessionGen: gen,
-        hintEndAyah: hintEndAyah,
-        vadEnabled: true,
-      );
-      if (!started || gen != _sessionGen) return;
-      try {
-        final proc = await Process.start('parec', const [
-          '--raw',
-          '--format=s16le',
-          '--rate=16000',
-          '--channels=1',
-          '--latency-msec=20',
-          '--process-time-msec=20',
-        ]);
-        if (gen != _sessionGen) {
-          proc.kill();
-          return;
-        }
-        _linuxMicProc = proc;
-        int? carryByte;
-        _linuxMicSub = proc.stdout.listen(
-          (chunk) {
-            final eng = _engine;
-            if (!active || eng == null || chunk.isEmpty) return;
-            final int totalBytes = chunk.length + (carryByte != null ? 1 : 0);
-            final int sampleCount = totalBytes >> 1;
-            if (sampleCount == 0) {
-              carryByte = chunk[0];
-              return;
-            }
-            final pcm = Int16List(sampleCount);
-            int src = 0;
-            int dst = 0;
-            if (carryByte != null) {
-              final lo = carryByte!;
-              final hi = chunk[src++];
-              int v = lo | (hi << 8);
-              if (v >= 0x8000) v -= 0x10000;
-              pcm[dst++] = v;
-              carryByte = null;
-            }
-            while (dst < sampleCount) {
-              final lo = chunk[src++];
-              final hi = chunk[src++];
-              int v = lo | (hi << 8);
-              if (v >= 0x8000) v -= 0x10000;
-              pcm[dst++] = v;
-            }
-            if (src < chunk.length) {
-              carryByte = chunk[src];
-            }
-            eng.pushPcm16(pcm);
-          },
-          onError: (Object err) {
-            error = 'Linux mic error: $err';
-            stop();
-          },
-          onDone: () {
-            if (_linuxMicProc == proc) {
-              _linuxMicProc = null;
-              _linuxMicSub = null;
-              if (active) stop();
-            }
-          },
-        );
-        _micActive = true;
-      } catch (e) {
-        if (gen == _sessionGen) await stop();
-        rethrow;
-      }
-    } else {
-      throw 'Microphone capture is only supported on Android, iOS, and Linux';
+    } catch (e) {
+      if (gen == _sessionGen) await stop();
+      rethrow;
     }
   }
 
@@ -578,18 +526,7 @@ class Recitation extends ChangeNotifier {
     _samplesTimer = null;
     _pauseVerifyTimer?.cancel();
     _pauseVerifyTimer = null;
-    if (_micActive) {
-      _micActive = false;
-      if (Platform.isAndroid || Platform.isIOS) {
-        await NativeAudioCapture.stop();
-      }
-    }
-    final sub = _linuxMicSub;
-    _linuxMicSub = null;
-    await sub?.cancel();
-    final proc = _linuxMicProc;
-    _linuxMicProc = null;
-    proc?.kill();
+    await _mic.stop();
     _engine?.stop();
     final follower = _follower;
     if (follower != null) {

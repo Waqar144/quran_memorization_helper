@@ -5,6 +5,7 @@ import 'package:quran_memorization_helper/models/routing.dart';
 import 'package:quran_memorization_helper/pages/main_page.dart';
 import 'package:quran_memorization_helper/pages/page_constants.dart';
 import 'package:quran_memorization_helper/pages/search_result_page.dart';
+import 'package:quran_memorization_helper/pages/voice_search_page.dart';
 import 'package:quran_memorization_helper/pages/settings_page.dart';
 import 'package:quran_memorization_helper/pages/quiz_para_selection_page.dart';
 import 'package:quran_memorization_helper/pages/quiz_page.dart';
@@ -43,6 +44,9 @@ MaterialPageRoute handleRoute(RouteSettings settings) {
         ),
         openSearchPage => QuranSearchPage(
           settings.arguments as QuranSearchPageArgs,
+        ),
+        voiceSearchPage => VoiceSearchPage(
+          settings.arguments as VoiceSearchPageArgs,
         ),
         // MainPage is the default
         _ => const MainPage(),

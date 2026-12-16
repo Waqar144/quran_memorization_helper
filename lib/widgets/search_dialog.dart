@@ -1,10 +1,16 @@
 import 'package:flutter/material.dart';
+import 'package:quran_memorization_helper/tilawa/recitation.dart';
 
 class SearchDialogResult {
   final String term;
   final bool wholeWord;
+  final bool voiceSearch;
 
-  SearchDialogResult({required this.term, required this.wholeWord});
+  SearchDialogResult({
+    required this.term,
+    required this.wholeWord,
+    this.voiceSearch = false,
+  });
 }
 
 class SearchDialog extends StatefulWidget {
@@ -25,6 +31,13 @@ class _SearchDialogState extends State<SearchDialog> {
     );
   }
 
+  void _openVoiceSearch() {
+    Navigator.pop(
+      context,
+      SearchDialogResult(term: '', wholeWord: false, voiceSearch: true),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
@@ -34,7 +47,17 @@ class _SearchDialogState extends State<SearchDialog> {
         children: [
           TextField(
             autofocus: true,
-            decoration: const InputDecoration(hintText: 'Enter search term...'),
+            decoration: InputDecoration(
+              hintText: 'Enter search term...',
+              suffixIcon:
+                  Recitation.isSupported
+                      ? IconButton(
+                        tooltip: 'Voice search',
+                        icon: const Icon(Icons.mic),
+                        onPressed: _openVoiceSearch,
+                      )
+                      : null,
+            ),
             onChanged: (value) => _searchInput = value,
             onSubmitted: _submit,
           ),

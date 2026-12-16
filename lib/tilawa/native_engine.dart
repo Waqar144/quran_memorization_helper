@@ -599,6 +599,135 @@ class NativeAudioCapture {
   }
 }
 
+/// Cross-platform microphone capture session (Android/iOS `NativeAudioCapture`,
+/// Linux `parec`) streaming 16 kHz mono PCM16 into a [NativeTilawaEngine].
+class TilawaMicSession {
+  bool _mobileActive = false;
+  Process? _linuxProc;
+  StreamSubscription<List<int>>? _linuxSub;
+
+  bool get isActive => _mobileActive || _linuxProc != null;
+
+  /// Requests microphone permission on mobile platforms. Throws if denied or
+  /// if the current platform does not support microphone capture.
+  static Future<void> ensurePermission() async {
+    if (Platform.isAndroid || Platform.isIOS) {
+      var granted = await NativeAudioCapture.hasPermission();
+      if (!granted) {
+        granted = await NativeAudioCapture.requestPermission();
+      }
+      if (!granted) {
+        throw 'No microphone permission';
+      }
+    } else if (!Platform.isLinux) {
+      throw 'Microphone capture is only supported on Android, iOS, and Linux';
+    }
+  }
+
+  /// Starts streaming microphone audio into [engine]. Call [ensurePermission]
+  /// first. [shouldContinue] is checked after async steps to abort if cancelled.
+  Future<bool> start({
+    required NativeTilawaEngine engine,
+    required bool Function() shouldContinue,
+    required void Function(String reason) onInterrupted,
+    required void Function(String error) onError,
+  }) async {
+    if (Platform.isAndroid || Platform.isIOS) {
+      await NativeAudioCapture.start(
+        engineHandle: engine.handleAddress,
+        onInterrupted: (reason) {
+          _mobileActive = false;
+          onInterrupted(reason);
+        },
+      );
+      if (!shouldContinue()) {
+        await NativeAudioCapture.stop();
+        return false;
+      }
+      _mobileActive = true;
+      return true;
+    } else if (Platform.isLinux) {
+      final proc = await Process.start('parec', const [
+        '--raw',
+        '--format=s16le',
+        '--rate=16000',
+        '--channels=1',
+        '--latency-msec=20',
+        '--process-time-msec=20',
+      ]);
+      if (!shouldContinue()) {
+        proc.kill();
+        return false;
+      }
+      _linuxProc = proc;
+      int? carryByte;
+      _linuxSub = proc.stdout.listen(
+        (chunk) {
+          if (!shouldContinue() || engine.isDisposed || chunk.isEmpty) return;
+          final int totalBytes = chunk.length + (carryByte != null ? 1 : 0);
+          final int sampleCount = totalBytes >> 1;
+          if (sampleCount == 0) {
+            carryByte = chunk[0];
+            return;
+          }
+          final pcm = Int16List(sampleCount);
+          int src = 0;
+          int dst = 0;
+          if (carryByte != null) {
+            final lo = carryByte!;
+            final hi = chunk[src++];
+            int v = lo | (hi << 8);
+            if (v >= 0x8000) v -= 0x10000;
+            pcm[dst++] = v;
+            carryByte = null;
+          }
+          while (dst < sampleCount) {
+            final lo = chunk[src++];
+            final hi = chunk[src++];
+            int v = lo | (hi << 8);
+            if (v >= 0x8000) v -= 0x10000;
+            pcm[dst++] = v;
+          }
+          if (src < chunk.length) {
+            carryByte = chunk[src];
+          }
+          engine.pushPcm16(pcm);
+        },
+        onError: (Object err) {
+          onError('Linux mic error: $err');
+        },
+        onDone: () {
+          if (_linuxProc == proc) {
+            _linuxProc = null;
+            _linuxSub = null;
+            if (shouldContinue()) {
+              onInterrupted('mic_closed');
+            }
+          }
+        },
+      );
+      return true;
+    } else {
+      throw 'Microphone capture is only supported on Android, iOS, and Linux';
+    }
+  }
+
+  Future<void> stop() async {
+    if (_mobileActive) {
+      _mobileActive = false;
+      if (Platform.isAndroid || Platform.isIOS) {
+        await NativeAudioCapture.stop();
+      }
+    }
+    final sub = _linuxSub;
+    _linuxSub = null;
+    await sub?.cancel();
+    final proc = _linuxProc;
+    _linuxProc = null;
+    proc?.kill();
+  }
+}
+
 /// Plays 16 kHz mono PCM16 review clips (Android `AudioTrack` or Linux `pacat`).
 class NativeAudioPlayback {
   NativeAudioPlayback._();

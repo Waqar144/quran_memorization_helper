@@ -263,7 +263,88 @@ class Reference {
     return _upperBound(key, lo) - lo;
   }
 
+  /// Votes for alignment diagonals (`(refStart - queryOffset) >> 4`) matching
+  /// 5-grams in `obs[hStart .. hStart + hLen)` and returns up to
+  /// [maxCandidates] bucket keys sorted by descending vote count.
+  ///
+  /// When [skipBasmala] is true, 5-grams starting inside an inserted surah-header
+  /// basmala (`isBasmala == 1`) are skipped so they don't crowd out real ayahs.
+  List<int> findCandidateBuckets(
+    List<int> obs,
+    int hStart,
+    int hLen, {
+    int maxHits = _maxHits,
+    int minVotes = 2,
+    int maxCandidates = 40,
+    bool skipBasmala = false,
+  }) {
+    final votes = <int, int>{};
+    final keys = _keys;
+    final starts = _starts;
+    final basmala = isBasmala;
+    for (int k = 0; k + _gram <= hLen; k++) {
+      int key = 0;
+      for (int j = 0; j < _gram; j++) {
+        key = key * _base + obs[hStart + k + j];
+      }
+      final lo = _lowerBound(key);
+      if (lo >= keys.length || keys[lo] != key) continue;
+      final hi = _upperBound(key, lo);
+      if (hi - lo > maxHits) continue;
+      for (int idx = lo; idx < hi; idx++) {
+        final pos = starts[idx];
+        if (skipBasmala && basmala[pos] == 1) continue;
+        final b = (pos - k) >> 4;
+        votes[b] = (votes[b] ?? 0) + 1;
+      }
+    }
+    if (votes.isEmpty) return const [];
+    final entries =
+        votes.entries.where((e) => e.value >= minVotes).toList()
+          ..sort((x, y) => y.value - x.value);
+    final limit = math.min(entries.length, maxCandidates);
+    return [for (int i = 0; i < limit; i++) entries[i].key];
+  }
+
+  static const int tokenBase = _base;
+  static const int gramLength = _gram;
   static const int _maxHits = 2000;
+}
+
+/// Precomputed flat typed phoneme alignment cost tables shared by
+/// [WordFollower] and voice search.
+class PhonemeCosts {
+  final Uint8List isShortVowel = Uint8List(_base);
+  final Uint8List isVowel = Uint8List(_base);
+  final Float64List subTable = Float64List(_base * _base);
+
+  PhonemeCosts(List<String> tokens) {
+    for (final v in const ['a', 'i', 'u']) {
+      final idx = tokens.indexOf(v);
+      if (idx >= 0 && idx + 1 < _base) {
+        isShortVowel[idx + 1] = 1;
+        isVowel[idx + 1] = 1;
+      }
+    }
+    for (final v in const ['A', 'I', 'U']) {
+      final idx = tokens.indexOf(v);
+      if (idx >= 0 && idx + 1 < _base) {
+        isVowel[idx + 1] = 1;
+      }
+    }
+    subTable.fillRange(0, subTable.length, 1.0);
+    for (int i = 0; i < _base; i++) {
+      subTable[i * _base + i] = 0.0;
+    }
+    for (final (s, l) in const [('a', 'A'), ('i', 'I'), ('u', 'U')]) {
+      final si = tokens.indexOf(s) + 1;
+      final li = tokens.indexOf(l) + 1;
+      if (si > 0 && li > 0 && si < _base && li < _base) {
+        subTable[si * _base + li] = 0.3;
+        subTable[li * _base + si] = 0.3;
+      }
+    }
+  }
 }
 
 class WordFollower {
@@ -377,9 +458,9 @@ class WordFollower {
   static const int _maxCandidates = 40;
 
   // Flat typed lookup tables (zero Set/Map hash lookups in _align inner loop).
-  final Uint8List _isShortVowel = Uint8List(_base);
-  final Uint8List _isVowel = Uint8List(_base);
-  final Float64List _subTable = Float64List(_base * _base);
+  final Uint8List _isShortVowel;
+  final Uint8List _isVowel;
+  final Float64List _subTable;
 
   // Reusable DP rows (grown only when window width exceeds capacity; zero per-step allocs).
   Float64List _prevRow = Float64List(512);
@@ -392,40 +473,31 @@ class WordFollower {
   Uint8List _skipRefBuf = Uint8List(128);
 
   WordFollower(
-    this.ref,
+    Reference ref,
     List<String> tokens, {
+    required int hintAyah,
+    int? hintEndAyah,
+    bool enableMistakeDetection = false,
+  }) : this._withCosts(
+         ref,
+         PhonemeCosts(tokens),
+         hintAyah: hintAyah,
+         hintEndAyah: hintEndAyah,
+         enableMistakeDetection: enableMistakeDetection,
+       );
+
+  WordFollower._withCosts(
+    this.ref,
+    PhonemeCosts costs, {
     required this.hintAyah,
     int? hintEndAyah,
     this.enableMistakeDetection = false,
   }) : hintEndAyah =
            (hintEndAyah ?? math.min(ref.ayahStart.length - 2, hintAyah + 14))
-               .clamp(hintAyah, ref.ayahStart.length - 2) {
-    for (final v in const ['a', 'i', 'u']) {
-      final idx = tokens.indexOf(v);
-      if (idx >= 0 && idx + 1 < _base) {
-        _isShortVowel[idx + 1] = 1;
-        _isVowel[idx + 1] = 1;
-      }
-    }
-    for (final v in const ['A', 'I', 'U']) {
-      final idx = tokens.indexOf(v);
-      if (idx >= 0 && idx + 1 < _base) {
-        _isVowel[idx + 1] = 1;
-      }
-    }
-    _subTable.fillRange(0, _subTable.length, 1.0);
-    for (int i = 0; i < _base; i++) {
-      _subTable[i * _base + i] = 0.0;
-    }
-    for (final (s, l) in const [('a', 'A'), ('i', 'I'), ('u', 'U')]) {
-      final si = tokens.indexOf(s) + 1;
-      final li = tokens.indexOf(l) + 1;
-      if (si > 0 && li > 0 && si < _base && li < _base) {
-        _subTable[si * _base + li] = 0.3;
-        _subTable[li * _base + si] = 0.3;
-      }
-    }
-  }
+               .clamp(hintAyah, ref.ayahStart.length - 2),
+       _isShortVowel = costs.isShortVowel,
+       _isVowel = costs.isVowel,
+       _subTable = costs.subTable;
 
   /// Adds decoded phonemes (token ids, without word boundaries or `foreign`). Returns whether anything shown
   /// changed: the current word, the revealed words, or a hint.
@@ -1640,33 +1712,18 @@ class WordFollower {
 
     // Vote for alignment diagonals (reference start - observed offset), in
     // buckets of 16 to absorb insertions and deletions.
-    final votes = <int, int>{};
-    final keys = ref._keys;
-    final starts = ref._starts;
-    for (int k = 0; k + _gram <= hLen; k++) {
-      int key = 0;
-      for (int j = 0; j < _gram; j++) {
-        key = key * _base + obs[hStart + k + j];
-      }
-      final lo = ref._lowerBound(key);
-      if (lo >= keys.length || keys[lo] != key) continue;
-      final hi = ref._upperBound(key, lo);
-      // Too common to say anything.
-      if (hi - lo > Reference._maxHits) continue;
-      for (int idx = lo; idx < hi; idx++) {
-        final b = (starts[idx] - k) >> 4;
-        votes[b] = (votes[b] ?? 0) + 1;
-      }
-    }
-    final buckets =
-        votes.entries.where((e) => e.value >= 2).toList()
-          ..sort((x, y) => y.value - x.value);
+    final buckets = ref.findCandidateBuckets(
+      obs,
+      hStart,
+      hLen,
+      maxCandidates: _maxCandidates,
+    );
 
     // Align top candidate buckets and cluster matches within `_clusterRadius`
     // so adjacent buckets hitting the exact same ayah don't look like a tie.
     final clusters = <(int end, double cost)>[];
-    for (final b in buckets.take(_maxCandidates)) {
-      final start = b.key << 4;
+    for (final bucketKey in buckets) {
+      final start = bucketKey << 4;
       final lo = math.max(0, start - 16);
       final hi = math.min(ref.length, start + 16 + hLen + 16);
       if (hi <= lo) continue;

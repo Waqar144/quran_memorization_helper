@@ -37,3 +37,9 @@ class QuranSearchPageArgs {
     required this.wholeWord,
   });
 }
+
+class VoiceSearchPageArgs {
+  final ParaAyatModel model;
+
+  const VoiceSearchPageArgs({required this.model});
+}

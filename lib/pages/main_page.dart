@@ -269,6 +269,19 @@ class MainPageState extends State<MainPage>
     }
   }
 
+  void _openVoiceSearchPage() async {
+    final page =
+        await Navigator.pushNamed(
+              context,
+              voiceSearchPage,
+              arguments: VoiceSearchPageArgs(model: _paraModel),
+            )
+            as int?;
+    if (page != null && mounted) {
+      _goToPage(page, animate: false);
+    }
+  }
+
   void _openSearchPage() async {
     final SearchDialogResult? result = await showDialog(
       context: context,
@@ -276,6 +289,10 @@ class MainPageState extends State<MainPage>
     );
 
     if (result != null && mounted) {
+      if (result.voiceSearch) {
+        _openVoiceSearchPage();
+        return;
+      }
       final String term = result.term;
       if (term.isEmpty) {
         return;
@@ -297,6 +314,7 @@ class MainPageState extends State<MainPage>
   Widget buildThreeDotMenu() {
     final Map<String, VoidCallback> actions = {
       'Search': _openSearchPage,
+      if (Recitation.isSupported) 'Voice Search': _openVoiceSearchPage,
       'Take Quiz': _openQuizParaSelectionPage,
       'Show Marked Ayahs': _openMarkedAyahsPage,
       'Bookmarks': _openBookmarksPage,
