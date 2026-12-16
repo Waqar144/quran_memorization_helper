@@ -598,10 +598,35 @@ class MainPageState extends State<MainPage>
     );
   }
 
+  Widget _recitationTimer({bool compact = false}) {
+    return ValueListenableBuilder<Duration>(
+      valueListenable: Recitation.instance.elapsedListenable,
+      builder: (context, elapsed, _) {
+        final text = Text(
+          formatRecitationDuration(elapsed),
+          style: Theme.of(context).textTheme.labelLarge?.copyWith(
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        );
+        if (compact) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: FittedBox(fit: BoxFit.scaleDown, child: text),
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: text,
+        );
+      },
+    );
+  }
+
   Widget _activeRecitationBar(RecitationStatus status) {
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
+        _recitationTimer(),
         IconButton(
           tooltip: "Stop reciting",
           onPressed: _onMicPressed,
@@ -742,6 +767,8 @@ class MainPageState extends State<MainPage>
                   onPressed: _onMicPressed,
                   icon: const Icon(Icons.stop, color: Colors.red),
                 ),
+                const SizedBox(height: 4),
+                _recitationTimer(compact: true),
               ],
             );
           }

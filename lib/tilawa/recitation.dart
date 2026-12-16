@@ -3,6 +3,7 @@
 // WordFollower, and how each word of the Mushaf should be shown while reciting.
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show ValueListenable, kDebugMode;
@@ -137,6 +138,13 @@ class Recitation extends ChangeNotifier {
   final ValueNotifier<WordPos?> _currentWordNotifier = ValueNotifier(null);
   ValueListenable<WordPos?> get currentWordListenable => _currentWordNotifier;
 
+  /// Elapsed duration of the active recitation session, updated every second.
+  final ValueNotifier<Duration> _elapsedNotifier = ValueNotifier(Duration.zero);
+  ValueListenable<Duration> get elapsedListenable => _elapsedNotifier;
+  Duration get elapsed => _elapsedNotifier.value;
+  final Stopwatch _sessionStopwatch = Stopwatch();
+  Timer? _elapsedTimer;
+
   /// Non-null when a finished recitation session had mistakes or hinted words
   /// waiting for user review. Cleared via [consumePendingReview] or on new start.
   final ValueNotifier<RecitationSessionSummary?> _pendingReviewNotifier =
@@ -221,11 +229,46 @@ class Recitation extends ChangeNotifier {
   static const int _immediateClipSamples = 16000 * 4 + 8000; // 4.5s
   static const int _followupClipSamples = 16000 * 5 + 8000; // 5.5s (~4.3s before + 1.2s after)
 
+  void _startElapsedTimer() {
+    _elapsedTimer?.cancel();
+    _sessionStopwatch
+      ..reset()
+      ..start();
+    _elapsedNotifier.value = Duration.zero;
+    _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!active) {
+        _stopElapsedTimer();
+        return;
+      }
+      final nextSec = math.max(
+        _elapsedNotifier.value.inSeconds + 1,
+        _sessionStopwatch.elapsed.inSeconds,
+      );
+      _elapsedNotifier.value = Duration(seconds: nextSec);
+    });
+  }
+
+  void _stopElapsedTimer() {
+    _elapsedTimer?.cancel();
+    _elapsedTimer = null;
+    _sessionStopwatch
+      ..stop()
+      ..reset();
+    if (_elapsedNotifier.value != Duration.zero) {
+      _elapsedNotifier.value = Duration.zero;
+    }
+  }
+
   void _setStatus(RecitationStatus s) {
     final wasActive = active;
     _statusNotifier.value = s;
     final isNowActive = active;
     if (wasActive != isNowActive) {
+      if (isNowActive) {
+        _startElapsedTimer();
+      } else {
+        _stopElapsedTimer();
+      }
       _notifyAllRangeListeners();
     }
     notifyListeners();
@@ -726,6 +769,20 @@ int pageForWord(int ayah, int word) {
     }
   }
   return p;
+}
+
+/// Formats a recitation duration as `MM:SS`, or `H:MM:SS` once >= 1 hour.
+String formatRecitationDuration(Duration d) {
+  final totalSeconds = d.inSeconds < 0 ? 0 : d.inSeconds;
+  final hours = totalSeconds ~/ 3600;
+  final minutes = (totalSeconds % 3600) ~/ 60;
+  final seconds = totalSeconds % 60;
+  final mm = minutes.toString().padLeft(2, '0');
+  final ss = seconds.toString().padLeft(2, '0');
+  if (hours > 0) {
+    return '$hours:$mm:$ss';
+  }
+  return '$mm:$ss';
 }
 
 /// The style a word gets while reciting; null for normal.

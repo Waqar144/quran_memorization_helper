@@ -1,11 +1,17 @@
+import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:quran_memorization_helper/models/ayat.dart';
 import 'package:quran_memorization_helper/models/settings.dart';
+import 'package:quran_memorization_helper/pages/main_page.dart';
 import 'package:quran_memorization_helper/quran_data/ayat.dart';
 import 'package:quran_memorization_helper/quran_data/quran_text.dart';
+import 'package:quran_memorization_helper/quran_data/surahs.dart';
+import 'package:quran_memorization_helper/tilawa/follower.dart';
 import 'package:quran_memorization_helper/tilawa/recitation.dart';
 import 'package:quran_memorization_helper/widgets/recitation_review_sheet.dart';
 
@@ -196,5 +202,73 @@ void main() {
     expect(find.byIcon(Icons.play_circle_outline), findsOneWidget);
 
     model.timer?.cancel();
+  });
+
+  testWidgets('Active recitation bar shows live ticking timer and resets on stop', (
+    tester,
+  ) async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMessageHandler(
+          'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle',
+          (_) async => const StandardMessageCodec().encodeMessage(<Object?>[]),
+        );
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMessageHandler(
+            'dev.flutter.pigeon.wakelock_plus_platform_interface.WakelockPlusApi.toggle',
+            null,
+          );
+    });
+
+    final manifest =
+        jsonDecode(File('assets/tilawa/lite-manifest.json').readAsStringSync())
+            as Map<String, dynamic>;
+    final tokens =
+        (manifest['tokens'] as String).runes.map(String.fromCharCode).toList();
+    final surahStarts = [for (int s = 0; s < 114; s++) toAbsoluteAyahOffset(s, 0)];
+    final ref = Reference.buildFromText(
+      File('assets/tilawa/phonemes-v3.txt').readAsStringSync(),
+      tokens,
+      surahStarts,
+    );
+
+    await tester.binding.setSurfaceSize(const Size(600, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    late MainPageState state;
+    await tester.runAsync(() async {
+      await tester.pumpWidget(const MaterialApp(home: MainPage()));
+      state = tester.state<MainPageState>(find.byType(MainPage));
+      await state.initialLoadFuture;
+    });
+    await tester.pumpAndSettle();
+
+    expect(find.text('00:00'), findsNothing);
+
+    final follower = WordFollower(ref, tokens, hintAyah: 0);
+    Recitation.instance.debugStartWithFollower(follower);
+    await tester.pump();
+
+    expect(find.byIcon(Icons.stop), findsOneWidget);
+    expect(find.byIcon(Icons.visibility), findsOneWidget);
+    expect(find.byIcon(Icons.lightbulb_outline), findsOneWidget);
+    expect(find.text('00:00'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.text('00:03'), findsOneWidget);
+
+    // Timer persists across portrait -> landscape switch without resetting.
+    await tester.binding.setSurfaceSize(const Size(800, 500));
+    await tester.pump();
+    expect(find.text('00:03'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('00:05'), findsOneWidget);
+
+    await Recitation.instance.stop(emitReview: false);
+    await tester.pump();
+    expect(find.text('00:05'), findsNothing);
+    expect(Recitation.instance.elapsed, Duration.zero);
+
+    state.model.timer?.cancel();
   });
 }

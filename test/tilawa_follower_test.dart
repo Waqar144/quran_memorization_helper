@@ -1014,4 +1014,18 @@ void main() {
     }
     expect(follower.current, WordPos(hud31, 3));
   });
+
+  test('formatRecitationDuration formats MM:SS and H:MM:SS cleanly', () {
+    expect(formatRecitationDuration(Duration.zero), '00:00');
+    expect(formatRecitationDuration(const Duration(seconds: 7)), '00:07');
+    expect(
+      formatRecitationDuration(const Duration(minutes: 4, seconds: 59)),
+      '04:59',
+    );
+    expect(
+      formatRecitationDuration(const Duration(hours: 1, minutes: 2, seconds: 5)),
+      '1:02:05',
+    );
+    expect(formatRecitationDuration(const Duration(seconds: -5)), '00:00');
+  });
 }
