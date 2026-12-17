@@ -2,7 +2,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:quran_memorization_helper/models/settings.dart';
+import 'package:quran_memorization_helper/quran_data/fifteen_line_indopak_layout.dart';
+import 'package:quran_memorization_helper/quran_data/fifteen_line_uthmani_layout.dart';
+import 'package:quran_memorization_helper/quran_data/sixteen_line_indopak_layout.dart';
 import 'package:quran_memorization_helper/quran_data/surahs.dart';
+import 'package:quran_memorization_helper/quran_data/thirteen_line_indopak_layout.dart';
 import 'package:quran_memorization_helper/tilawa/follower.dart';
 import 'package:quran_memorization_helper/tilawa/recitation.dart';
 
@@ -1013,6 +1018,56 @@ void main() {
       follower.push(phOf(c));
     }
     expect(follower.current, WordPos(hud31, 3));
+  });
+
+  test('pageForWord keeps split-ayah words on their actual page across all Mushafs', () {
+    final prevMushaf = Settings.instance.mushaf;
+    addTearDown(() {
+      Settings.instance.mushaf = prevMushaf;
+      Settings.instance.timer?.cancel();
+    });
+
+    // Regression: 16-line IndoPak Surah 30:6 (ayahIdx 3414) starts at the bottom
+    // of page index 363 (Page 364) for words 0..4 and continues at word 5 on
+    // page index 364 (Page 365).
+    Settings.instance.mushaf = Mushaf.Indopak16Line;
+    final rum6 = toAbsoluteAyahOffset(29, 5); // 30:6 == 3414
+    for (int w = 0; w < 5; w++) {
+      expect(pageForWord(rum6, w), 363, reason: '30:6 word $w is on page 364');
+    }
+    expect(pageForWord(rum6, 5), 364, reason: '30:6 word 5 starts page 365');
+    expect(pageForWord(rum6, 6), 364);
+
+    // Exhaustive check: at every page boundary where page `p` starts mid-ayah
+    // (`wordStartInAyahIdx > 0`), `wordStartInAyahIdx - 1` must map to `p - 1`
+    // and `wordStartInAyahIdx` must map to `p`.
+    final layouts = {
+      Mushaf.Indopak16Line: pages16Indopak,
+      Mushaf.Indopak15Line: pages15Indopak,
+      Mushaf.Indopak13Line: pages13Indopak,
+      Mushaf.Uthmani15Line: pages15Uthmani,
+    };
+    for (final entry in layouts.entries) {
+      Settings.instance.mushaf = entry.key;
+      final pages = entry.value;
+      for (int p = 1; p < pages.length; p++) {
+        final first = pages[p].lines.firstWhere((l) => l.ayahIdx >= 0);
+        if (first.wordStartInAyahIdx > 0 && first.ayahIdx != 3917) {
+          expect(
+            pageForWord(first.ayahIdx, first.wordStartInAyahIdx - 1),
+            p - 1,
+            reason:
+                '${entry.key} page $p split ayah ${first.ayahIdx} word ${first.wordStartInAyahIdx - 1}',
+          );
+          expect(
+            pageForWord(first.ayahIdx, first.wordStartInAyahIdx),
+            p,
+            reason:
+                '${entry.key} page $p split ayah ${first.ayahIdx} word ${first.wordStartInAyahIdx}',
+          );
+        }
+      }
+    }
   });
 
   test('formatRecitationDuration formats MM:SS and H:MM:SS cleanly', () {

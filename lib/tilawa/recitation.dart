@@ -1058,18 +1058,28 @@ int pageForWord(int ayah, int word) {
   final m = Settings.instance.mushaf;
   final pages = _pagesFor(m);
   if (ayah == Recitation._ilYaseen && word >= 3) word -= 1;
-  int p = getPageForAyah(ayah, m).clamp(0, pages.length - 1);
-  while (p + 1 < pages.length) {
-    final first = _firstAyahLine(pages[p + 1]);
-    if (first == null) break;
+  // Binary search for the last page whose first ayah line starts at or before
+  // `(ayah, word)`. Using binary search directly over page boundaries avoids
+  // `getPageForAyah` jumping to the next page when an ayah splits across pages.
+  int lo = 0;
+  int hi = pages.length - 1;
+  int ans = 0;
+  while (lo <= hi) {
+    final mid = (lo + hi) >> 1;
+    final first = _firstAyahLine(pages[mid]);
+    if (first == null) {
+      hi = mid - 1;
+      continue;
+    }
     if (first.ayahIdx < ayah ||
         (first.ayahIdx == ayah && first.wordStartInAyahIdx <= word)) {
-      p++;
+      ans = mid;
+      lo = mid + 1;
     } else {
-      break;
+      hi = mid - 1;
     }
   }
-  return p;
+  return ans;
 }
 
 /// Formats a recitation duration as `MM:SS`, or `H:MM:SS` once >= 1 hour.
