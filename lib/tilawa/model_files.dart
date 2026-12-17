@@ -4,7 +4,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:path_provider/path_provider.dart';
 
 const String kModelAsset = 'assets/tilawa/model.onnx';
-const int kModelBytes = 24684101;
+const int kModelBytes = 24869045;
 
 /// Where the extracted ONNX model lives on disk.
 /// On Linux, `~/.local/share/tilawa-spike` is reused when present so dev runs
