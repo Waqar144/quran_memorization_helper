@@ -36,6 +36,7 @@ class Settings extends ChangeNotifier {
   bool _colorMutashabihat = true;
   bool _reflowMode = false;
   bool _enableMistakeDetection = false;
+  bool _enableMistakeClipReport = false;
   TemporaryState temporaryState = TemporaryState();
 
   // constants
@@ -115,6 +116,15 @@ class Settings extends ChangeNotifier {
     }
   }
 
+  bool get enableMistakeClipReport => _enableMistakeClipReport;
+  set enableMistakeClipReport(bool s) {
+    if (s != _enableMistakeClipReport) {
+      _enableMistakeClipReport = s;
+      notifyListeners();
+      persist();
+    }
+  }
+
   factory Settings() {
     return _instance;
   }
@@ -129,6 +139,7 @@ class Settings extends ChangeNotifier {
       'reflowMode': _reflowMode,
       'fontSize': _fontSize,
       'enableMistakeDetection': _enableMistakeDetection,
+      'enableMistakeClipReport': _enableMistakeClipReport,
     };
   }
 
@@ -142,6 +153,7 @@ class Settings extends ChangeNotifier {
     _mushaf = Mushaf.values[json["mushaf"] ?? Mushaf.Indopak16Line.index];
     _reflowMode = json["reflowMode"] ?? false;
     _enableMistakeDetection = json["enableMistakeDetection"] ?? false;
+    _enableMistakeClipReport = json["enableMistakeClipReport"] ?? false;
     _fontSize = json["fontSize"] ?? _minFontSize;
     if (_fontSize < _minFontSize) {
       _fontSize = _minFontSize;

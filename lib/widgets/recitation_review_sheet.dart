@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:quran_memorization_helper/debug/mistake_clip_recorder.dart';
 import 'package:quran_memorization_helper/models/ayat.dart';
 import 'package:quran_memorization_helper/models/settings.dart';
 import 'package:quran_memorization_helper/quran_data/ayat.dart';
@@ -43,6 +44,8 @@ class RecitationReviewSheet extends StatefulWidget {
   final Future<void> Function(Int16List samples, VoidCallback onComplete)?
       onPlayClip;
   final Future<void> Function()? onStopClip;
+  final Future<String?> Function(List<MistakeClipReportEntry> entries)?
+      onExportClips;
 
   const RecitationReviewSheet({
     super.key,
@@ -50,6 +53,7 @@ class RecitationReviewSheet extends StatefulWidget {
     required this.paraModel,
     this.onPlayClip,
     this.onStopClip,
+    this.onExportClips,
   });
 
   @override
@@ -60,6 +64,11 @@ class _RecitationReviewSheetState extends State<RecitationReviewSheet> {
   late final List<_AyahReviewGroup> _groups;
   final Set<(int, int)> _alreadySaved = {};
   final Set<(int, int)> _selected = {};
+  final Set<(int, int)> _reportSelected = {};
+  bool _reportExported = false;
+  bool _exporting = false;
+  String? _exportStatus;
+  bool _exportError = false;
   (int, int)? _playingKey;
 
   @override
@@ -93,11 +102,123 @@ class _RecitationReviewSheetState extends State<RecitationReviewSheet> {
         widget.onPlayClip ??
         (samples, onComplete) =>
             NativeAudioPlayback.playPcm16(samples, onComplete: onComplete);
-    await playFn(clip, () {
+    await playFn(previewSliceForClip(clip), () {
       if (mounted && _playingKey == key) {
         setState(() => _playingKey = null);
       }
     });
+  }
+
+  void _toggleReport(RecitationFlaggedWord w) {
+    final key = (w.ayahIdx, w.wordIdx);
+    setState(() {
+      if (!_reportSelected.remove(key)) {
+        _reportSelected.add(key);
+      }
+      _reportExported = false;
+      _exportStatus = null;
+      _exportError = false;
+    });
+  }
+
+  List<MistakeClipReportEntry> _buildReportEntries() {
+    final entries = <MistakeClipReportEntry>[];
+    for (final item in widget.summary.items) {
+      final key = (item.ayahIdx, item.wordIdx);
+      if (!_reportSelected.contains(key)) continue;
+      final clip = item.audioClip;
+      if (clip == null || clip.isEmpty) continue;
+      entries.add(
+        MistakeClipReportEntry(
+          ayahIdx: item.ayahIdx,
+          wordIdx: item.wordIdx,
+          isMistake: item.isMistake,
+          isHint: item.isHint,
+          isManualMark: item.isManualMark,
+          selectedToAdd: _selected.contains(key),
+          alreadyMarkedInDb: _alreadySaved.contains(key),
+          audioClip: clip,
+          diagnostics: item.diagnostics,
+        ),
+      );
+    }
+    return entries;
+  }
+
+  Future<bool> _exportReportClips() async {
+    if (_exporting) return false;
+    final entries = _buildReportEntries();
+    if (entries.isEmpty) return false;
+    setState(() {
+      _exporting = true;
+      _exportStatus = null;
+      _exportError = false;
+    });
+    try {
+      final exportFn = widget.onExportClips ?? exportMistakeReportZip;
+      final saved = await exportFn(entries);
+      if (!mounted) return saved != null;
+      if (saved == null) {
+        setState(() {
+          _exporting = false;
+        });
+        return false;
+      }
+      setState(() {
+        _exporting = false;
+        _reportExported = true;
+        _exportError = false;
+        _exportStatus =
+            'Saved ${entries.length} ${entries.length == 1 ? 'clip' : 'clips'} to zip';
+      });
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      setState(() {
+        _exporting = false;
+        _exportError = true;
+        _exportStatus = 'Export failed: $e';
+      });
+      return false;
+    }
+  }
+
+  Widget _buildReportButton(
+    RecitationFlaggedWord w,
+    ThemeData theme, {
+    bool compact = false,
+  }) {
+    final key = (w.ayahIdx, w.wordIdx);
+    final flagged = _reportSelected.contains(key);
+    return IconButton(
+      onPressed: _exporting ? null : () => _toggleReport(w),
+      tooltip: flagged ? 'Remove from clip zip' : 'Save clip for analysis',
+      visualDensity: compact ? VisualDensity.compact : null,
+      padding: compact ? EdgeInsets.zero : null,
+      constraints:
+          compact ? const BoxConstraints(minWidth: 32, minHeight: 32) : null,
+      icon: Icon(
+        flagged ? Icons.flag : Icons.flag_outlined,
+        color: flagged ? Colors.orange.shade800 : null,
+      ),
+    );
+  }
+
+  Widget _buildClipActions(
+    RecitationFlaggedWord w,
+    ThemeData theme, {
+    bool compact = false,
+  }) {
+    if (!enableMistakeClipReport) {
+      return _buildPlayButton(w, theme, compact: compact);
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _buildPlayButton(w, theme, compact: compact),
+        _buildReportButton(w, theme, compact: compact),
+      ],
+    );
   }
 
   Widget _buildPlayButton(
@@ -191,9 +312,11 @@ class _RecitationReviewSheetState extends State<RecitationReviewSheet> {
   String _subtitleText() {
     final m = widget.summary.mistakeCount;
     final h = widget.summary.hintCount;
+    final manual = widget.summary.manualMarkCount;
     final parts = <String>[];
     if (m > 0) parts.add('$m ${m == 1 ? 'mistake' : 'mistakes'}');
     if (h > 0) parts.add('$h ${h == 1 ? 'hint' : 'hints'}');
+    if (manual > 0) parts.add('$manual manual');
     return '${parts.join(', ')} — select words to add to Marked Ayahs';
   }
 
@@ -252,11 +375,15 @@ class _RecitationReviewSheetState extends State<RecitationReviewSheet> {
 
   String _reasonLabel(RecitationFlaggedWord w) {
     if (_alreadySaved.contains((w.ayahIdx, w.wordIdx))) {
+      if (w.isManualMark && !w.isMistake && !w.isHint) {
+        return 'Already marked · Manual';
+      }
       return 'Already marked';
     }
     if (w.isMistake && w.isHint) return 'Mistake · Hint';
     if (w.isMistake) return 'Mistake';
-    return 'Hint';
+    if (w.isHint) return 'Hint';
+    return 'Manual';
   }
 
   Widget _buildGroupTile(_AyahReviewGroup group, ThemeData theme) {
@@ -277,7 +404,7 @@ class _RecitationReviewSheetState extends State<RecitationReviewSheet> {
           padding: const EdgeInsets.only(top: 4),
           child: Text('$label · ${_reasonLabel(w)}'),
         ),
-        secondary: hasClip ? _buildPlayButton(w, theme) : null,
+        secondary: hasClip ? _buildClipActions(w, theme) : null,
       );
     }
 
@@ -345,7 +472,7 @@ class _RecitationReviewSheetState extends State<RecitationReviewSheet> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           chip,
-                          _buildPlayButton(w, theme, compact: true),
+                          _buildClipActions(w, theme, compact: true),
                         ],
                       );
                     },
@@ -409,25 +536,73 @@ class _RecitationReviewSheetState extends State<RecitationReviewSheet> {
             ),
           ),
           const Divider(height: 1),
+          if (_exportStatus != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: Row(
+                children: [
+                  Icon(
+                    _exportError ? Icons.error_outline : Icons.check_circle,
+                    size: 16,
+                    color: _exportError ? theme.colorScheme.error : Colors.green,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      _exportStatus!,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color:
+                            _exportError ? theme.colorScheme.error : Colors.green,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop(null),
-                  child: const Text('Dismiss'),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  onPressed:
-                      _selected.isEmpty
-                          ? null
-                          : () =>
-                              Navigator.of(context).pop(_buildSelectedAyats()),
-                  child: Text('Add Selected (${_selected.length})'),
-                ),
-              ],
+            child: SizedBox(
+              width: double.infinity,
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  TextButton(
+                    onPressed:
+                        _exporting
+                            ? null
+                            : () => Navigator.of(context).pop(null),
+                    child: const Text('Dismiss'),
+                  ),
+                  if (enableMistakeClipReport && _reportSelected.isNotEmpty)
+                    OutlinedButton.icon(
+                      onPressed: _exporting ? null : _exportReportClips,
+                      icon: const Icon(Icons.archive_outlined, size: 18),
+                      label: Text(
+                        _exporting
+                            ? 'Saving...'
+                            : 'Save Clips (${_reportSelected.length})',
+                      ),
+                    ),
+                  FilledButton(
+                    onPressed:
+                        _selected.isEmpty || _exporting
+                            ? null
+                            : () async {
+                              if (enableMistakeClipReport &&
+                                  _reportSelected.isNotEmpty &&
+                                  !_reportExported) {
+                                await _exportReportClips();
+                              }
+                              if (!context.mounted) return;
+                              Navigator.of(context).pop(_buildSelectedAyats());
+                            },
+                    child: Text('Add Selected (${_selected.length})'),
+                  ),
+                ],
+              ),
             ),
           ),
         ],

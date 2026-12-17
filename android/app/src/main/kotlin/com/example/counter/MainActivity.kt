@@ -5,12 +5,15 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
 import androidx.annotation.NonNull
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 import java.io.FileOutputStream
 
 class MainActivity : FlutterActivity() {
@@ -18,8 +21,11 @@ class MainActivity : FlutterActivity() {
   private val AUDIO_CHANNEL_NAME = "org.quran_rev_helper/tilawaAudio"
   private val WRITE_REQUEST_CODE = 101
   private val RECORD_AUDIO_REQUEST_CODE = 102
+  private val SAVE_ZIP_REQUEST_CODE = 103
   private lateinit var result: MethodChannel.Result
   private lateinit var data: String
+  private var pendingZipResult: MethodChannel.Result? = null
+  private var pendingZipFilePath: String? = null
   private var pendingMicPermResult: MethodChannel.Result? = null
   private val audioCapture = AudioCapture()
   private val audioPlayback = AudioPlayback()
@@ -107,7 +113,17 @@ class MainActivity : FlutterActivity() {
           data = jsonData
           backupDatabase()
         } else {
-          result.error("ERROR", "No data provided", null)
+          callResult.error("ERROR", "No data provided", null)
+        }
+      } else if (call.method == "saveZipFile") {
+        val filePath = call.argument<String?>("filePath")
+        val fileName = call.argument<String?>("fileName") ?: "mistake_clips.zip"
+        if (filePath != null) {
+          pendingZipResult = callResult
+          pendingZipFilePath = filePath
+          saveZipDocument(fileName)
+        } else {
+          callResult.error("ERROR", "No filePath provided", null)
         }
       } else {
         callResult.notImplemented()
@@ -138,6 +154,21 @@ class MainActivity : FlutterActivity() {
     startActivityForResult(intent, WRITE_REQUEST_CODE)
   }
 
+  private fun saveZipDocument(fileName: String) {
+    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+      addCategory(Intent.CATEGORY_OPENABLE)
+      type = "application/zip"
+      putExtra(Intent.EXTRA_TITLE, fileName)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        putExtra(
+          DocumentsContract.EXTRA_INITIAL_URI,
+          Uri.parse("content://com.android.externalstorage.documents/document/primary:Download")
+        )
+      }
+    }
+    startActivityForResult(intent, SAVE_ZIP_REQUEST_CODE)
+  }
+
   override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
     super.onActivityResult(requestCode, resultCode, data)
     if (requestCode == WRITE_REQUEST_CODE) {
@@ -151,6 +182,41 @@ class MainActivity : FlutterActivity() {
       } else {
         result.success("CANCELED")
       }
+    } else if (requestCode == SAVE_ZIP_REQUEST_CODE) {
+      val zipResult = pendingZipResult
+      val srcPath = pendingZipFilePath
+      pendingZipResult = null
+      pendingZipFilePath = null
+      if (zipResult == null) return
+      if (resultCode == Activity.RESULT_OK) {
+        val uri = data?.data
+        if (uri != null && srcPath != null) {
+          writeZipToUri(uri, srcPath, zipResult)
+        } else {
+          zipResult.error("ERROR", "No uri or source file", null)
+        }
+      } else {
+        zipResult.success("CANCELED")
+      }
+    }
+  }
+
+  private fun writeZipToUri(uri: Uri, srcPath: String, zipResult: MethodChannel.Result) {
+    try {
+      val srcFile = File(srcPath)
+      val out = contentResolver.openOutputStream(uri)
+      if (out == null) {
+        zipResult.error("ERROR", "Failed to open output stream", null)
+        return
+      }
+      out.use { outputStream ->
+        srcFile.inputStream().use { inputStream ->
+          inputStream.copyTo(outputStream)
+        }
+      }
+      zipResult.success("SUCCESS")
+    } catch (e: Exception) {
+      zipResult.error("ERROR", "Unable to write zip: $e", null)
     }
   }
 

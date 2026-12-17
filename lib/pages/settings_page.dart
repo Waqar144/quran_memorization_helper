@@ -432,6 +432,19 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  Widget _mistakeClipReportTile() {
+    return SwitchListTile(
+      title: const Text("Export mistake clips"),
+      subtitle: const Text(
+        "Allow saving mistake audio clips and diagnostics as a zip from review",
+      ),
+      value: Settings.instance.enableMistakeClipReport,
+      onChanged: (bool newValue) {
+        Settings.instance.enableMistakeClipReport = newValue;
+      },
+    );
+  }
+
   Widget _customTranslationTile() {
     return ListTile(
       title: const Text("Change Translation"),
@@ -558,6 +571,7 @@ class _SettingsPageState extends State<SettingsPage> {
           _tapToShowTranslationTile(),
           _mutashabihaColoringTile(),
           _mistakeDetectionTile(),
+          _mistakeClipReportTile(),
           _customTranslationTile(),
           _createBackupWidget(),
           _restoreBackupWidget(),

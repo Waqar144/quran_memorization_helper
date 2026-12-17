@@ -612,6 +612,7 @@ class _ReadQuranWidget extends State<ReadQuranWidget>
       // add
       Ayat ayat = Ayat("", [wordIdx], ayahIdx: ayahIdx);
       widget.model.addAyahs([ayat]);
+      Recitation.instance.recordManualMark(ayahIdx, wordIdx);
     }
   }
 

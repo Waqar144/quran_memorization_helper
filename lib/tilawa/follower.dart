@@ -382,6 +382,16 @@ class WordFollower {
   /// [enableMistakeDetection] is true), keyed by [wordKey].
   final Set<int> mistakes = {};
 
+  /// Detector trigger reason for each flagged mistake key (for diagnostics).
+  final Map<int, String> mistakeTriggers = {};
+
+  /// Returns up to the last [maxCount] observed phoneme token IDs.
+  List<int> recentObservedPhonemes([int maxCount = 80]) {
+    if (_obs.isEmpty || maxCount <= 0) return const [];
+    final start = math.max(0, _obs.length - maxCount);
+    return _obs.sublist(start);
+  }
+
   /// Phonemes heard since the position last moved; a stall mistake is flagged
   /// at most once per stall position.
   int _sinceMove = 0;
@@ -630,6 +640,7 @@ class WordFollower {
           minRightContext: 2,
         )) {
           if (mistakes.add(pw.key)) {
+            mistakeTriggers[pw.key] = 'stall_pending';
             lastChangedKeys.add(pw.key);
             anyFlagged = true;
           }
@@ -642,6 +653,7 @@ class WordFollower {
       if (stalled != null) {
         final k = wordKey(stalled.ayah, stalled.word);
         if (mistakes.add(k)) {
+          mistakeTriggers[k] = 'stall';
           lastChangedKeys.add(k);
           _lastStallMistakeKey = k;
           _lastStallObsLen = _obs.length;
@@ -663,6 +675,7 @@ class WordFollower {
     revealed.clear();
     hinted.clear();
     mistakes.clear();
+    mistakeTriggers.clear();
     _pendingVerify.clear();
     _verifiedClean.clear();
     _sinceMove = 0;
@@ -794,6 +807,7 @@ class WordFollower {
       // A clean Hifz restart arrived right after a stall flag — retract it.
       final retracted = _lastStallMistakeKey!;
       if (mistakes.remove(retracted)) {
+        mistakeTriggers.remove(retracted);
         lastChangedKeys.add(retracted);
       }
       _lastStallMistakeKey = null;
@@ -882,6 +896,7 @@ class WordFollower {
         allowSkipHypothesis: false,
       )) {
         if (mistakes.add(pw.key)) {
+          mistakeTriggers[pw.key] = 'immediate_sub';
           lastChangedKeys.add(pw.key);
         }
         if (revealed.add(pw.key)) {
@@ -930,6 +945,7 @@ class WordFollower {
               allowSkipHypothesis: false,
             )) {
           if (mistakes.add(ck)) {
+            mistakeTriggers[ck] = 'current_word_sub';
             lastChangedKeys.add(ck);
           }
           if (revealed.add(ck)) {
@@ -945,6 +961,7 @@ class WordFollower {
       if (mistakes.contains(pw.key) || hinted.contains(pw.key)) continue;
       if (_isWordMistake(pw.start, pw.end, end)) {
         if (mistakes.add(pw.key)) {
+          mistakeTriggers[pw.key] = 'lookahead_verify';
           lastChangedKeys.add(pw.key);
         }
         if (revealed.add(pw.key)) {
@@ -981,6 +998,7 @@ class WordFollower {
       }
       if (_isWordMistake(pw.start, pw.end, _pos, minRightContext: 2)) {
         if (mistakes.add(pw.key)) {
+          mistakeTriggers[pw.key] = 'pause_verify';
           lastChangedKeys.add(pw.key);
           flagged = true;
         }
@@ -1030,6 +1048,7 @@ class WordFollower {
               allowSkipHypothesis: false,
             )) {
           if (mistakes.add(k)) {
+            mistakeTriggers[k] = 'pause_current_sub';
             lastChangedKeys.add(k);
             flagged = true;
           }

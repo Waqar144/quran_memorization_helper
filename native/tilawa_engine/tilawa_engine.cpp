@@ -39,7 +39,7 @@ struct TilawaEngine {
   static constexpr int kFeatRingMask = kFeatRingFrames - 1;
   static constexpr int kDrainChunk = 1600;     // 100 ms max drain per worker iteration
   static constexpr int kMaxStepPhonemes = 64;
-  static constexpr uint32_t kHistoryCapacity = 16000 * 10;  // 10s rolling PCM16 (~320 KB)
+  static constexpr uint32_t kHistoryCapacity = 16000 * 14;  // 14s rolling PCM16 (~448 KB)
 
   tilawa::ModelManifest manifest;
   tilawa::Fbank fbank;

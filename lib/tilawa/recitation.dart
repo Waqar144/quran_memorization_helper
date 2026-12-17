@@ -8,6 +8,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show ValueListenable, kDebugMode;
 import 'package:flutter/material.dart';
+import 'package:quran_memorization_helper/debug/mistake_clip_recorder.dart';
 import 'package:quran_memorization_helper/models/settings.dart';
 import 'package:quran_memorization_helper/quran_data/fifteen_line_indopak_layout.dart';
 import 'package:quran_memorization_helper/quran_data/fifteen_line_uthmani_layout.dart';
@@ -35,17 +36,23 @@ class RecitationFlaggedWord {
   final int wordIdx;
   final bool isMistake;
   final bool isHint;
+  final bool isManualMark;
 
-  /// Optional 16 kHz mono PCM16 audio clip (~4–5.5 s) recorded around the
-  /// moment this mistake was detected, for playback in the review sheet.
+  /// Optional 16 kHz mono PCM16 audio clip recorded around the moment this
+  /// word was flagged/marked, for playback and optional bug-report export.
   final Int16List? audioClip;
+
+  /// Optional live follower diagnostics captured with [audioClip] (temporary).
+  final MistakeClipDiagnostics? diagnostics;
 
   const RecitationFlaggedWord({
     required this.ayahIdx,
     required this.wordIdx,
     required this.isMistake,
     required this.isHint,
+    this.isManualMark = false,
     this.audioClip,
+    this.diagnostics,
   });
 
   @override
@@ -54,14 +61,16 @@ class RecitationFlaggedWord {
       other.ayahIdx == ayahIdx &&
       other.wordIdx == wordIdx &&
       other.isMistake == isMistake &&
-      other.isHint == isHint;
+      other.isHint == isHint &&
+      other.isManualMark == isManualMark;
 
   @override
-  int get hashCode => Object.hash(ayahIdx, wordIdx, isMistake, isHint);
+  int get hashCode =>
+      Object.hash(ayahIdx, wordIdx, isMistake, isHint, isManualMark);
 
   @override
   String toString() =>
-      'RecitationFlaggedWord(ayah: $ayahIdx, word: $wordIdx, mistake: $isMistake, hint: $isHint)';
+      'RecitationFlaggedWord(ayah: $ayahIdx, word: $wordIdx, mistake: $isMistake, hint: $isHint, manual: $isManualMark)';
 }
 
 /// Summary of session mistakes and manually hinted words captured when a
@@ -76,6 +85,7 @@ class RecitationSessionSummary {
   bool get isNotEmpty => items.isNotEmpty;
   int get mistakeCount => items.where((i) => i.isMistake).length;
   int get hintCount => items.where((i) => i.isHint).length;
+  int get manualMarkCount => items.where((i) => i.isManualMark).length;
 }
 
 /// Shared loaded native engine, phoneme 5-gram reference index, and manifest.
@@ -222,12 +232,21 @@ class Recitation extends ChangeNotifier {
   Timer? _samplesTimer;
   Timer? _pauseVerifyTimer;
   final Map<int, Int16List> _mistakeClips = {};
+  final Map<int, MistakeClipDiagnostics> _mistakeDiagnostics = {};
+  final Set<(int, int)> _manualMarks = {};
+  final Map<(int, int), Int16List> _manualMarkClips = {};
+  final Map<(int, int), MistakeClipDiagnostics> _manualMarkDiagnostics = {};
   final List<Timer> _clipFollowupTimers = [];
   final TilawaMicSession _mic = TilawaMicSession();
 
   static const int _maxMistakeClips = 30;
-  static const int _immediateClipSamples = 16000 * 4 + 8000; // 4.5s
-  static const int _followupClipSamples = 16000 * 5 + 8000; // 5.5s (~4.3s before + 1.2s after)
+  static int get _immediateClipSamples =>
+      enableMistakeClipReport ? 16000 * 8 + 8000 : 16000 * 4 + 8000; // 8.5s / 4.5s
+  static int get _followupClipSamples =>
+      enableMistakeClipReport ? 16000 * 10 : 16000 * 5 + 8000; // 10s / 5.5s
+  static Duration get _followupDelay => Duration(
+    milliseconds: enableMistakeClipReport ? 1500 : 1200,
+  );
 
   void _startElapsedTimer() {
     _elapsedTimer?.cancel();
@@ -474,13 +493,25 @@ class Recitation extends ChangeNotifier {
     });
   }
 
-  /// Builds a deduplicated, Quran-ordered summary of all mistakes and hinted
-  /// words from [follower], mapped into app Mushaf word indices.
+  /// Builds a deduplicated, Quran-ordered summary of all mistakes, hinted
+  /// words, and (when clip reporting is enabled) manually marked words from
+  /// [follower], mapped into app Mushaf word indices.
   static RecitationSessionSummary buildSessionSummary(
     WordFollower follower, {
     Map<int, Int16List>? clips,
+    Map<int, MistakeClipDiagnostics>? diagnostics,
+    Set<(int, int)>? manualMarks,
+    Map<(int, int), Int16List>? manualMarkClips,
+    Map<(int, int), MistakeClipDiagnostics>? manualMarkDiagnostics,
   }) {
-    final merged = <(int, int), (bool isMistake, bool isHint, Int16List? clip)>{};
+    final merged =
+        <(int, int), (
+          bool isMistake,
+          bool isHint,
+          bool isManualMark,
+          Int16List? clip,
+          MistakeClipDiagnostics? diag,
+        )>{};
     final hasQuranText = QuranText.instance.ayahCount() > 0;
 
     void record(int tilawaKey, {required bool isMistake, required bool isHint}) {
@@ -493,11 +524,14 @@ class Recitation extends ChangeNotifier {
         return;
       }
       final prev = merged[(ayah, appWord)];
-      final clip = prev?.$3 ?? clips?[tilawaKey];
+      final clip = prev?.$4 ?? clips?[tilawaKey];
+      final diag = prev?.$5 ?? diagnostics?[tilawaKey];
       merged[(ayah, appWord)] = (
         (prev?.$1 ?? false) || isMistake,
         (prev?.$2 ?? false) || isHint,
+        prev?.$3 ?? false,
         clip,
+        diag,
       );
     }
 
@@ -506,6 +540,26 @@ class Recitation extends ChangeNotifier {
     }
     for (final k in follower.hinted) {
       record(k, isMistake: false, isHint: true);
+    }
+    if (manualMarks != null) {
+      for (final key in manualMarks) {
+        final (ayah, appWord) = key;
+        if (ayah < 0 || ayah >= 6236 || appWord < 0) continue;
+        if (hasQuranText &&
+            !QuranText.instance.ayahContainsWordIndex(ayah, appWord)) {
+          continue;
+        }
+        final prev = merged[key];
+        final clip = prev?.$4 ?? manualMarkClips?[key];
+        final diag = prev?.$5 ?? manualMarkDiagnostics?[key];
+        merged[key] = (
+          prev?.$1 ?? false,
+          prev?.$2 ?? false,
+          true,
+          clip,
+          diag,
+        );
+      }
     }
 
     final keys = merged.keys.toList()
@@ -521,7 +575,9 @@ class Recitation extends ChangeNotifier {
           wordIdx: key.$2,
           isMistake: merged[key]!.$1,
           isHint: merged[key]!.$2,
-          audioClip: merged[key]!.$3,
+          isManualMark: merged[key]!.$3,
+          audioClip: merged[key]!.$4,
+          diagnostics: merged[key]!.$5,
         ),
     ]);
   }
@@ -532,19 +588,109 @@ class Recitation extends ChangeNotifier {
     }
     _clipFollowupTimers.clear();
     _mistakeClips.clear();
+    _mistakeDiagnostics.clear();
+    _manualMarks.clear();
+    _manualMarkClips.clear();
+    _manualMarkDiagnostics.clear();
+  }
+
+  MistakeClipDiagnostics? _snapshotDiagnostics({
+    required String source,
+    required int tilawaWordIdx,
+    String? detectorTrigger,
+  }) {
+    if (!enableMistakeClipReport) return null;
+    final f = _follower;
+    if (f == null) return null;
+    final tokens = _manifest?.tokens;
+    final recentIds = f.recentObservedPhonemes(80);
+    final sb = StringBuffer();
+    if (tokens != null) {
+      for (final id in recentIds) {
+        if (id >= 1 && id <= tokens.length) {
+          sb.write(tokens[id - 1]);
+        }
+      }
+    }
+    final cur = f.current;
+    return MistakeClipDiagnostics(
+      source: source,
+      detectorTrigger: detectorTrigger,
+      tilawaWordIdx: tilawaWordIdx,
+      followerAyahIdx: cur?.ayah,
+      followerWordIdx: cur?.word,
+      followerLocked: f.locked,
+      lastCost: f.lastCost,
+      hintAyah: f.hintAyah,
+      hintEndAyah: f.hintEndAyah,
+      recentPhonemes: sb.toString(),
+      modelId: _manifest?.id,
+      capturedAt: DateTime.now(),
+    );
+  }
+
+  /// Records a word manually marked by the user while recitation is active
+  /// (captures a False Negative clip for temporary model improvement).
+  void recordManualMark(int ayahIdx, int wordIdx, {Int16List? debugClip}) {
+    if (!enableMistakeClipReport || !active) return;
+    final key = (ayahIdx, wordIdx);
+    _manualMarks.add(key);
+    final tilawaKey = tilawaKeys(ayahIdx, wordIdx).first;
+    final diag = _snapshotDiagnostics(
+      source: 'manual_mark',
+      tilawaWordIdx: tilawaKey % 1000,
+    );
+    if (diag != null) {
+      _manualMarkDiagnostics[key] = diag;
+    }
+    if (debugClip != null) {
+      _manualMarkClips[key] = debugClip;
+      return;
+    }
+    final eng = _engine;
+    if (eng == null) return;
+    if (_mistakeClips.length + _manualMarkClips.length >= _maxMistakeClips) {
+      return;
+    }
+    final immediate = eng.copyRecentPcm16(_immediateClipSamples);
+    if (immediate.isNotEmpty) {
+      _manualMarkClips[key] = immediate;
+    }
+    late final Timer t;
+    t = Timer(_followupDelay, () {
+      _clipFollowupTimers.remove(t);
+      final curEng = _engine;
+      if (!active || curEng == null || !_manualMarks.contains(key)) return;
+      final extended = curEng.copyRecentPcm16(_followupClipSamples);
+      if (extended.isNotEmpty) {
+        _manualMarkClips[key] = extended;
+      }
+    });
+    _clipFollowupTimers.add(t);
   }
 
   void _captureClipsForNewMistakes(Set<int> mistakes) {
     final eng = _engine;
+    final f = _follower;
     if (eng == null || mistakes.isEmpty) return;
     for (final k in mistakes) {
       if (_mistakeClips.containsKey(k)) continue;
-      if (_mistakeClips.length >= _maxMistakeClips) break;
+      if (_mistakeClips.length + _manualMarkClips.length >= _maxMistakeClips) {
+        break;
+      }
       final immediate = eng.copyRecentPcm16(_immediateClipSamples);
       if (immediate.isEmpty) continue;
       _mistakeClips[k] = immediate;
+      final diag = _snapshotDiagnostics(
+        source: 'auto_mistake',
+        tilawaWordIdx: k % 1000,
+        detectorTrigger: f?.mistakeTriggers[k],
+      );
+      if (diag != null) {
+        _mistakeDiagnostics[k] = diag;
+      }
       late final Timer t;
-      t = Timer(const Duration(milliseconds: 1200), () {
+      t = Timer(_followupDelay, () {
         _clipFollowupTimers.remove(t);
         final curEng = _engine;
         final curFollower = _follower;
@@ -578,7 +724,14 @@ class Recitation extends ChangeNotifier {
     }
     final summary =
         follower != null
-            ? buildSessionSummary(follower, clips: _mistakeClips)
+            ? buildSessionSummary(
+              follower,
+              clips: _mistakeClips,
+              diagnostics: _mistakeDiagnostics,
+              manualMarks: _manualMarks,
+              manualMarkClips: _manualMarkClips,
+              manualMarkDiagnostics: _manualMarkDiagnostics,
+            )
             : null;
     _clearMistakeClips();
     _follower = null;
@@ -692,6 +845,25 @@ class Recitation extends ChangeNotifier {
       f.hinted.add(k3);
       f.revealed.add(k3);
       f.lastChangedKeys.add(k3);
+    }
+    if (enableMistakeClipReport) {
+      final eng = _engine;
+      final hk = WordFollower.wordKey(pos.ayah, pos.word);
+      if (eng != null &&
+          !_mistakeClips.containsKey(hk) &&
+          _mistakeClips.length + _manualMarkClips.length < _maxMistakeClips) {
+        final immediate = eng.copyRecentPcm16(_immediateClipSamples);
+        if (immediate.isNotEmpty) {
+          _mistakeClips[hk] = immediate;
+          final diag = _snapshotDiagnostics(
+            source: 'hint',
+            tilawaWordIdx: pos.word,
+          );
+          if (diag != null) {
+            _mistakeDiagnostics[hk] = diag;
+          }
+        }
+      }
     }
     _notifyRangeListenersForKeys(f.lastChangedKeys);
     notifyListeners();
