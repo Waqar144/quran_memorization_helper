@@ -20,6 +20,7 @@ struct StateSpec {
 
 struct ModelManifest {
   std::string id;
+  std::string tokens;
   int window = 45;
   int shift = 32;
   int blank_id = 0;

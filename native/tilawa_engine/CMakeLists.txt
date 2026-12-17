@@ -10,6 +10,7 @@ set(TILAWA_SOURCES
   vad.cpp
   manifest.cpp
   ort_runner.cpp
+  word_verifier.cpp
   tilawa_engine.cpp
   third_party/dart/dart_api_dl.c
 )

@@ -190,6 +190,7 @@ bool ParseManifestJson(const std::string& json, ModelManifest* out, std::string*
         if (err) *err = "invalid tokens";
         return false;
       }
+      out->tokens = tokens;
       ParseTokensUtf8(tokens, &out->vocab, &out->word_boundary_id, &out->foreign_id);
     } else if (key == "window") {
       int64_t v = 0;

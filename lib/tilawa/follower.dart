@@ -29,6 +29,32 @@ class WordPos {
   String toString() => 'WordPos(ayah: $ayah, word: $word, basmala: $basmala)';
 }
 
+/// Completed word crop + reference phoneme context queued for the Tilawa v5
+/// second-pass word verifier (`word-microscope.onnx`).
+class CompletedWordSite {
+  final int wordKey;
+  final int ayahIdx;
+  final int wordIdx;
+  final int cropStartFrame40;
+  final int cropEndFrame40;
+  final Uint8List targetIds;
+  final int curStart;
+  final int curLen;
+  final bool pausedAfter;
+
+  const CompletedWordSite({
+    required this.wordKey,
+    required this.ayahIdx,
+    required this.wordIdx,
+    required this.cropStartFrame40,
+    required this.cropEndFrame40,
+    required this.targetIds,
+    required this.curStart,
+    required this.curLen,
+    required this.pausedAfter,
+  });
+}
+
 const int _gram = 5;
 const int _base = 40; // token ids are < 40
 
@@ -360,6 +386,9 @@ class WordFollower {
   /// Observed phonemes so far, as token ids (word boundaries and `foreign` dropped).
   final List<int> _obs = [];
 
+  /// Parallel 40 ms output frame index for each observed phoneme (`-1` if omitted).
+  final List<int> _obsFrames = [];
+
   /// Start index in `_obs` of the current contiguous recitation segment
   /// (advanced on initial lock and on backtrack so stale pre-backtrack audio
   /// cannot contaminate forward alignment costs).
@@ -384,6 +413,30 @@ class WordFollower {
 
   /// Detector trigger reason for each flagged mistake key (for diagnostics).
   final Map<int, String> mistakeTriggers = {};
+
+  /// Optional human-readable slip reason (e.g. 'Vowel slip', 'Letter slip')
+  /// set when the second-pass word verifier flags a pronunciation slip.
+  final Map<int, String> slipLabels = {};
+
+  /// Completed words whose streaming check passed and are ready for second-pass
+  /// verification by `word-microscope.onnx`. Drained by `Recitation`.
+  final List<CompletedWordSite> pendingVerifierSites = [];
+  final Set<int> _verifierQueued = {};
+
+  /// Records a second-pass verifier slip on [key] if not already flagged or hinted.
+  /// Returns true if the display state changed.
+  bool recordVerifierSlip(int key, String trigger, {String? label}) {
+    lastChangedKeys.clear();
+    if (mistakes.contains(key) || hinted.contains(key)) return false;
+    mistakes.add(key);
+    mistakeTriggers[key] = trigger;
+    if (label != null && label.isNotEmpty) {
+      slipLabels[key] = label;
+    }
+    lastChangedKeys.add(key);
+    revealed.add(key);
+    return true;
+  }
 
   /// Returns up to the last [maxCount] observed phoneme token IDs.
   List<int> recentObservedPhonemes([int maxCount = 80]) {
@@ -511,10 +564,17 @@ class WordFollower {
 
   /// Adds decoded phonemes (token ids, without word boundaries or `foreign`). Returns whether anything shown
   /// changed: the current word, the revealed words, or a hint.
-  bool push(List<int> phonemes) {
+  bool push(List<int> phonemes, {List<int>? frames}) {
     lastChangedKeys.clear();
     if (phonemes.isEmpty) return false;
     _obs.addAll(phonemes);
+    if (frames != null && frames.length == phonemes.length) {
+      _obsFrames.addAll(frames);
+    } else {
+      for (int i = 0; i < phonemes.length; i++) {
+        _obsFrames.add(-1);
+      }
+    }
     if (!_locked) {
       final hStart = math.max(0, _obs.length - _searchTail);
       final hLen = _obs.length - hStart;
@@ -676,6 +736,9 @@ class WordFollower {
     hinted.clear();
     mistakes.clear();
     mistakeTriggers.clear();
+    slipLabels.clear();
+    pendingVerifierSites.clear();
+    _verifierQueued.clear();
     _pendingVerify.clear();
     _verifiedClean.clear();
     _sinceMove = 0;
@@ -687,7 +750,9 @@ class WordFollower {
     // Retain only the freshest phonemes so the stale wrong prefix doesn't
     // bias the new search.
     if (_obs.length > _minLocalSearch) {
-      _obs.removeRange(0, _obs.length - _minLocalSearch);
+      final drop = _obs.length - _minLocalSearch;
+      _obs.removeRange(0, drop);
+      _obsFrames.removeRange(0, drop);
     }
     _obsSegmentStart = 0;
   }
@@ -959,7 +1024,13 @@ class WordFollower {
         end - _pendingVerify.first.end >= _verifyLookahead) {
       final pw = _pendingVerify.removeAt(0);
       if (mistakes.contains(pw.key) || hinted.contains(pw.key)) continue;
-      if (_isWordMistake(pw.start, pw.end, end)) {
+      if (_isWordMistake(
+        pw.start,
+        pw.end,
+        end,
+        captureSite: true,
+        pausedAfter: false,
+      )) {
         if (mistakes.add(pw.key)) {
           mistakeTriggers[pw.key] = 'lookahead_verify';
           lastChangedKeys.add(pw.key);
@@ -996,7 +1067,14 @@ class WordFollower {
           _verifiedClean.contains(pw.key)) {
         continue;
       }
-      if (_isWordMistake(pw.start, pw.end, _pos, minRightContext: 2)) {
+      if (_isWordMistake(
+        pw.start,
+        pw.end,
+        _pos,
+        minRightContext: 2,
+        captureSite: true,
+        pausedAfter: false,
+      )) {
         if (mistakes.add(pw.key)) {
           mistakeTriggers[pw.key] = 'pause_verify';
           lastChangedKeys.add(pw.key);
@@ -1046,6 +1124,8 @@ class WordFollower {
               _pos,
               minRightContext: 0,
               allowSkipHypothesis: false,
+              captureSite: true,
+              pausedAfter: true,
             )) {
           if (mistakes.add(k)) {
             mistakeTriggers[k] = 'pause_current_sub';
@@ -1077,6 +1157,8 @@ class WordFollower {
     int? obsEnd,
     int minRightContext = 4,
     bool allowSkipHypothesis = true,
+    bool captureSite = false,
+    bool pausedAfter = false,
   }) {
     final wLen = we - ws;
     if (wLen <= 0) return false;
@@ -1184,6 +1266,31 @@ class WordFollower {
     if (minRightContext > 0 && alignedEnd < we + minRightContext) return false;
     if (minRightContext == 0 && alignedEnd < ctxHi - 1) return false;
 
+    // Locate the immediately preceding non-basmala word `[prevWs, prevWe)` inside
+    // `[ctxLo, ws)` for second-pass verifier context.
+    int prevWe = ws;
+    while (prevWe > ctxLo && refBasmala[prevWe - 1] == 1) {
+      prevWe--;
+    }
+    int prevWs = prevWe;
+    if (prevWe > ctxLo) {
+      final pa = ref.ayahOf[prevWe - 1];
+      final pwIdx = ref.wordOf[prevWe - 1];
+      while (prevWs > ctxLo &&
+          refBasmala[prevWs - 1] == 0 &&
+          ref.ayahOf[prevWs - 1] == pa &&
+          ref.wordOf[prevWs - 1] == pwIdx) {
+        prevWs--;
+      }
+      // Only include prev word if it wasn't clipped by ctxLo.
+      if (prevWs > 0 &&
+          refBasmala[prevWs - 1] == 0 &&
+          ref.ayahOf[prevWs - 1] == pa &&
+          ref.wordOf[prevWs - 1] == pwIdx) {
+        prevWs = prevWe;
+      }
+    }
+
     // Locate the immediately following non-basmala word `[nextWs, nextWe)` inside
     // `[we, ctxHi)` so we can distinguish an extraneous word inserted between
     // two clean words from bleed-over of a substituted/longer next word.
@@ -1192,6 +1299,7 @@ class WordFollower {
       nextWs++;
     }
     int nextWe = nextWs;
+    bool nextWordFull = false;
     if (nextWs < ctxHi) {
       final na = ref.ayahOf[nextWs];
       final nw = ref.wordOf[nextWs];
@@ -1201,6 +1309,11 @@ class WordFollower {
           ref.wordOf[nextWe] == nw) {
         nextWe++;
       }
+      nextWordFull =
+          nextWe >= ref.length ||
+          refBasmala[nextWe] != 0 ||
+          ref.ayahOf[nextWe] != na ||
+          ref.wordOf[nextWe] != nw;
     }
 
     // Backtrace to measure cost, matched phonemes, consonant errors, and core
@@ -1221,6 +1334,11 @@ class WordFollower {
     int nextConsMatched = 0;
     int nextConsErr = 0;
     int nextWordMatched = 0;
+    int prevMinF = -1;
+    int curMinF = -1;
+    int curMaxF = -1;
+    int nextMinF = -1;
+    int nextMaxF = -1;
     int bi = n;
     int bj = bestJ;
     while (bi > 0) {
@@ -1228,8 +1346,14 @@ class WordFollower {
       if (d == 1) {
         final rk = ctxLo + bj - 1;
         final r = refPh[rk];
-        final sc = subTable[_obs[obsStart + bi - 1] * _base + r];
+        final obsIdx = obsStart + bi - 1;
+        final frame = _obsFrames[obsIdx];
+        final sc = subTable[_obs[obsIdx] * _base + r];
         if (rk >= ws && rk < we) {
+          if (frame >= 0) {
+            if (curMinF < 0 || frame < curMinF) curMinF = frame;
+            if (frame > curMaxF) curMaxF = frame;
+          }
           wCost += sc;
           if (sc == 0.0) {
             wExact++;
@@ -1242,11 +1366,19 @@ class WordFollower {
             if (isShort[r] == 0) coreErr++;
           }
         } else if (rk >= nextWs && rk < nextWe) {
+          if (frame >= 0) {
+            if (nextMinF < 0 || frame < nextMinF) nextMinF = frame;
+            if (frame > nextMaxF) nextMaxF = frame;
+          }
           if (sc == 0.0) {
             nextWordMatched++;
             if (isVowel[r] == 0) nextConsMatched++;
           } else if (sc >= 0.5 && isVowel[r] == 0) {
             nextConsErr++;
+          }
+        } else if (rk >= prevWs && rk < prevWe) {
+          if (frame >= 0 && (prevMinF < 0 || frame < prevMinF)) {
+            prevMinF = frame;
           }
         }
         bi--;
@@ -1330,8 +1462,80 @@ class WordFollower {
         coreErr >= 2;
     if (isMorphSub) return true;
 
+    void maybeQueueVerifierSite() {
+      if (!captureSite || curMinF < 0 || curMaxF < curMinF) return;
+      final a = ref.ayahOf[ws];
+      final w = ref.wordOf[ws];
+      final k = wordKey(a, w);
+      if (!_verifierQueued.add(k)) return;
+
+      // Detect mid-ayah waqf pause: a >= 400 ms gap (10 frames at 40 ms) before
+      // the next word means the reciter paused on this word (dropping final harakah).
+      final effectivePausedAfter =
+          pausedAfter || (nextMinF >= 0 && (nextMinF - curMaxF) >= 10);
+
+      // Keep crop <= ~80 40 ms frames (~3.2s) so it fits within word-microscope's 3.8s max.
+      const int maxSpan40 = 78;
+      int startF = curMinF;
+      int endF = curMaxF;
+      bool usePrev = false;
+      bool useNext = false;
+      if (prevWs < prevWe &&
+          prevMinF >= 0 &&
+          prevMinF <= startF &&
+          (endF - prevMinF) <= maxSpan40) {
+        startF = prevMinF;
+        usePrev = true;
+      }
+      if (!effectivePausedAfter &&
+          nextWordFull &&
+          nextWs < nextWe &&
+          alignedEnd >= nextWe &&
+          nextMaxF >= endF &&
+          (nextMaxF - startF) <= maxSpan40) {
+        endF = nextMaxF;
+        useNext = true;
+      }
+
+      final prevLen = usePrev ? (prevWe - prevWs) : 0;
+      final curLen = we - ws;
+      final nextLen = useNext ? (nextWe - nextWs) : 0;
+      final targetIds = Uint8List(prevLen + curLen + nextLen);
+      int off = 0;
+      if (usePrev) {
+        for (int idx = prevWs; idx < prevWe; idx++) {
+          targetIds[off++] = refPh[idx];
+        }
+      }
+      for (int idx = ws; idx < we; idx++) {
+        targetIds[off++] = refPh[idx];
+      }
+      if (useNext) {
+        for (int idx = nextWs; idx < nextWe; idx++) {
+          targetIds[off++] = refPh[idx];
+        }
+      }
+
+      pendingVerifierSites.add(
+        CompletedWordSite(
+          wordKey: k,
+          ayahIdx: a,
+          wordIdx: w,
+          cropStartFrame40: math.max(0, startF - 2),
+          cropEndFrame40: endF + 6,
+          targetIds: targetIds,
+          curStart: prevLen,
+          curLen: curLen,
+          pausedAfter: effectivePausedAfter,
+        ),
+      );
+    }
+
     // Fast path: clearly well-matched word doesn't need skip-hypothesis DP.
-    if (consErrRate < 0.45 && matchRatio > 0.40) return false;
+    if (consErrRate < 0.45 && matchRatio > 0.40) {
+      maybeQueueVerifierSite();
+      return false;
+    }
 
     final isSub =
         wDelMax >= 2.5 &&
@@ -1344,11 +1548,17 @@ class WordFollower {
                 consMatchRate <= 0.40 &&
                 errWithBound >= 0.42));
     if (isSub) return true;
-    if (!allowSkipHypothesis) return false;
+    if (!allowSkipHypothesis) {
+      maybeQueueVerifierSite();
+      return false;
+    }
     // Only flag single-word pure skips on substantial content words (>= 3
     // consonants, wDelMax >= 5.0); shorter function words (like `إِنِّي`, `فِي`,
     // `مِنْ`, `مَثَلُ`) are frequently compressed/dropped by CTC at fast Hadr pace.
-    if (wDelMax < 5.0 || consTotal < 3) return false;
+    if (wDelMax < 5.0 || consTotal < 3) {
+      maybeQueueVerifierSite();
+      return false;
+    }
 
     // Compare against skip hypothesis: `ref[ctxLo..ws) + ref[we..ctxHi)`.
     final ms = (ws - ctxLo) + (ctxHi - we);
@@ -1408,7 +1618,9 @@ class WordFollower {
     }
     final skipDelta = fullBest - skipBest;
 
-    return skipDelta >= 0.50 * wDelMax && matchRatio <= 0.35;
+    final isSkip = skipDelta >= 0.50 * wDelMax && matchRatio <= 0.35;
+    if (!isSkip) maybeQueueVerifierSite();
+    return isSkip;
   }
 
   /// Manually reveals and hints the next unrevealed non-basmala word after

@@ -380,8 +380,12 @@ class _RecitationReviewSheetState extends State<RecitationReviewSheet> {
       }
       return 'Already marked';
     }
-    if (w.isMistake && w.isHint) return 'Mistake · Hint';
-    if (w.isMistake) return 'Mistake';
+    final mistakeLabel =
+        (w.slipLabel != null && w.slipLabel!.isNotEmpty)
+            ? w.slipLabel!
+            : 'Mistake';
+    if (w.isMistake && w.isHint) return '$mistakeLabel · Hint';
+    if (w.isMistake) return mistakeLabel;
     if (w.isHint) return 'Hint';
     return 'Manual';
   }

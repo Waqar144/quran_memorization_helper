@@ -104,6 +104,54 @@ TILAWA_EXPORT int32_t tilawa_engine_copy_recent_pcm16(
     int32_t max_samples,
     int16_t* out_pcm);
 
+typedef enum TilawaSlipClass {
+  TILAWA_SLIP_NONE = 0,
+  TILAWA_SLIP_SHORT_VOWEL = 1,
+  TILAWA_SLIP_LONG_VOWEL = 2,
+  TILAWA_SLIP_VOWEL_LENGTH = 3,
+  TILAWA_SLIP_CONSONANT = 4,
+} TilawaSlipClass;
+
+typedef struct TilawaVerifyResult {
+  int32_t status;         // 0 = clean, 1 = slip found, 2 = skipped, -1 = error
+  int32_t slip_class;     // TilawaSlipClass
+  int32_t phoneme_index;  // 0-based index within current word (-1 if none)
+  int32_t expected_id;    // expected token id (-1 if none)
+  int32_t observed_id;    // observed token id (-1 if none)
+  float llr;              // log-likelihood ratio in nats
+  int64_t infer_us;       // verifier inference + Viterbi duration in microseconds
+} TilawaVerifyResult;
+
+// Loads the Tilawa v5 LocalWordMicroscope ONNX/ORT verifier session on `engine`.
+// Returns 0 on success, -1 on failure (with message in `err_buf`).
+TILAWA_EXPORT int32_t tilawa_engine_load_verifier(
+    TilawaEngine* engine,
+    const char* model_path,
+    const char* optimized_ort_path,
+    int32_t num_threads,
+    char* err_buf,
+    int32_t err_buf_len);
+
+// Runs the word verifier on the rolling 10 ms fbank history covering 40 ms
+// frames `[crop_start_frame40, crop_end_frame40)` for `target_ids[0..total_len)`
+// (prev + cur + next word phoneme IDs), scoring `target_ids[cur_start .. cur_start + cur_len)`.
+// If `short_vowel_need <= 0` or `other_need <= 0`, upstream defaults (6.0 / 6.8) are used.
+// Set `check_consonants = 0` to skip similar-letter (makharij) consonant slips.
+// Returns `out_result->status` (0 = clean, 1 = slip, 2 = skipped, -1 = error).
+TILAWA_EXPORT int32_t tilawa_engine_verify_word(
+    TilawaEngine* engine,
+    int32_t crop_start_frame40,
+    int32_t crop_end_frame40,
+    const uint8_t* target_ids,
+    int32_t total_len,
+    int32_t cur_start,
+    int32_t cur_len,
+    int32_t paused_after,
+    int32_t check_consonants,
+    float short_vowel_need,
+    float other_need,
+    TilawaVerifyResult* out_result);
+
 #ifdef __cplusplus
 }
 #endif

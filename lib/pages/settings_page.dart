@@ -419,6 +419,20 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  Widget _sectionHeader(String title) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      child: Text(
+        title,
+        style: theme.textTheme.titleSmall?.copyWith(
+          color: theme.colorScheme.primary,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
   Widget _mistakeDetectionTile() {
     return SwitchListTile(
       title: const Text("Detect recitation mistakes"),
@@ -429,6 +443,46 @@ class _SettingsPageState extends State<SettingsPage> {
       onChanged: (bool newValue) {
         Settings.instance.enableMistakeDetection = newValue;
       },
+    );
+  }
+
+  Widget _wordVerifierTile() {
+    final enabled = Settings.instance.enableMistakeDetection;
+    return SwitchListTile(
+      title: const Text("Detect tashkeel mistakes"),
+      subtitle: Text(
+        enabled
+            ? "Detect wrong harakat (fatha, kasra, damma) and madd mistakes"
+            : "Enable 'Detect recitation mistakes' to detect tashkeel mistakes",
+      ),
+      value: enabled && Settings.instance.enableWordVerifier,
+      onChanged:
+          enabled
+              ? (bool newValue) {
+                Settings.instance.enableWordVerifier = newValue;
+              }
+              : null,
+    );
+  }
+
+  Widget _similarLetterCheckTile() {
+    final enabled =
+        Settings.instance.enableMistakeDetection &&
+        Settings.instance.enableWordVerifier;
+    return SwitchListTile(
+      title: const Text("Detect similar letter mistakes"),
+      subtitle: Text(
+        enabled
+            ? "Detect confused letters (e.g. \u2066ح\u2069/\u2066ه\u2069, \u2066ق\u2069/\u2066ك\u2069, \u2066ص\u2069/\u2066س\u2069)"
+            : "Enable 'Detect tashkeel mistakes' to check similar letters",
+      ),
+      value: enabled && Settings.instance.enableSimilarLetterCheck,
+      onChanged:
+          enabled
+              ? (bool newValue) {
+                Settings.instance.enableSimilarLetterCheck = newValue;
+              }
+              : null,
     );
   }
 
@@ -570,11 +624,15 @@ class _SettingsPageState extends State<SettingsPage> {
           _createFontSizeTile(),
           _tapToShowTranslationTile(),
           _mutashabihaColoringTile(),
-          _mistakeDetectionTile(),
-          _mistakeClipReportTile(),
           _customTranslationTile(),
           _createBackupWidget(),
           _restoreBackupWidget(),
+          const Divider(),
+          _sectionHeader("Mistake Detection"),
+          _mistakeDetectionTile(),
+          _wordVerifierTile(),
+          _similarLetterCheckTile(),
+          _mistakeClipReportTile(),
           const Divider(),
           _reportAnIssue(),
           _email(),

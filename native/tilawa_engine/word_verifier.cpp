@@ -1,0 +1,525 @@
+#include "word_verifier.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <unordered_map>
+#include <utility>
+
+namespace tilawa {
+namespace {
+
+int64_t NowUs() {
+  using namespace std::chrono;
+  return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::string ConsumeStatus(const OrtApi* api, OrtStatus* status) {
+  if (!status) return {};
+  const char* msg = api->GetErrorMessage(status);
+  std::string out = msg ? msg : "unknown ORT error";
+  api->ReleaseStatus(status);
+  return out;
+}
+
+bool EndsWith(const std::string& s, const char* suffix) {
+  const size_t slen = std::strlen(suffix);
+  return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
+// Splits a UTF-8 string into individual UTF-8 codepoint strings.
+std::vector<std::string> SplitUtf8Codepoints(const std::string& s) {
+  std::vector<std::string> out;
+  size_t i = 0;
+  while (i < s.size()) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    size_t step = 1;
+    if ((c & 0xE0) == 0xC0) step = 2;
+    else if ((c & 0xF0) == 0xE0) step = 3;
+    else if ((c & 0xF8) == 0xF0) step = 4;
+    if (i + step > s.size()) step = s.size() - i;
+    out.push_back(s.substr(i, step));
+    i += step;
+  }
+  return out;
+}
+
+// Per-crop CMVN normalization matching upstream `normalizeCropFbank`.
+void NormalizeCropFbank(const float* raw, int32_t t10, float* out) {
+  constexpr int kMels = WordVerifier::kMelBins;
+  for (int m = 0; m < kMels; ++m) {
+    double sum = 0.0;
+    for (int t = 0; t < t10; ++t) {
+      sum += raw[t * kMels + m];
+    }
+    const double mean = sum / t10;
+    double sq = 0.0;
+    for (int t = 0; t < t10; ++t) {
+      const double d = raw[t * kMels + m] - mean;
+      sq += d * d;
+    }
+    const float inv_std = static_cast<float>(1.0 / (std::sqrt(sq / t10) + 1e-5));
+    const float fmean = static_cast<float>(mean);
+    for (int t = 0; t < t10; ++t) {
+      out[t * kMels + m] = (raw[t * kMels + m] - fmean) * inv_std;
+    }
+  }
+}
+
+// Exact 0-latency 20 ms CTC Viterbi forced alignment of `target_ids[0..L)` over
+// `[t20, vocab]` log-probabilities. Writes half-open `[start, end)` spans.
+bool CtcViterbiAlign20ms(const float* log_probs,
+                         int32_t t20,
+                         const uint8_t* target_ids,
+                         int32_t L,
+                         int32_t vocab,
+                         std::vector<std::pair<int32_t, int32_t>>* out_spans) {
+  if (L <= 0 || t20 < L) return false;
+  const int32_t M = 2 * L + 1;
+  std::vector<int32_t> S(M, 0);
+  for (int32_t i = 0; i < L; ++i) {
+    S[2 * i + 1] = static_cast<int32_t>(target_ids[i]);
+  }
+
+  constexpr double kNegInf = -1e30;
+  std::vector<double> prev(M, kNegInf);
+  std::vector<double> curr(M, kNegInf);
+  std::vector<int8_t> back(static_cast<size_t>(t20) * M, 0);
+
+  prev[0] = log_probs[S[0]];
+  if (M > 1) prev[1] = log_probs[S[1]];
+
+  for (int32_t t = 1; t < t20; ++t) {
+    std::fill(curr.begin(), curr.end(), kNegInf);
+    const float* row = log_probs + static_cast<size_t>(t) * vocab;
+    int8_t* bp = back.data() + static_cast<size_t>(t) * M;
+    for (int32_t s = 0; s < M; ++s) {
+      double best = prev[s];
+      int8_t step = 0;
+      if (s > 0 && prev[s - 1] > best) {
+        best = prev[s - 1];
+        step = 1;
+      }
+      if (s > 1 && S[s] != 0 && S[s] != S[s - 2] && prev[s - 2] > best) {
+        best = prev[s - 2];
+        step = 2;
+      }
+      if (best > kNegInf * 0.5) {
+        curr[s] = best + row[S[s]];
+        bp[s] = step;
+      }
+    }
+    prev.swap(curr);
+  }
+
+  int32_t s = M - 1;
+  if (M >= 2 && prev[M - 2] > prev[M - 1]) s = M - 2;
+  if (!(prev[s] > kNegInf * 0.5)) return false;
+
+  std::vector<int32_t> path(t20, 0);
+  path[t20 - 1] = s;
+  for (int32_t t = t20 - 1; t > 0; --t) {
+    s -= back[static_cast<size_t>(t) * M + s];
+    path[t - 1] = s;
+  }
+
+  out_spans->assign(L, {-1, -1});
+  for (int32_t t = 0; t < t20; ++t) {
+    const int32_t st = path[t];
+    if ((st & 1) == 1) {
+      const int32_t k = st >> 1;
+      if ((*out_spans)[k].first < 0) (*out_spans)[k].first = t;
+      (*out_spans)[k].second = t + 1;
+    }
+  }
+  for (int32_t k = 0; k < L; ++k) {
+    if ((*out_spans)[k].first < 0) return false;
+  }
+  return true;
+}
+
+// `max_{j != exp, 2 <= j <= vocab-2} peak(j) - peak(exp)` over [a20, b20).
+void WordCtcPhoneLlr(const float* log_probs,
+                     int32_t t20,
+                     int32_t a20,
+                     int32_t b20,
+                     int32_t expected_id,
+                     int32_t vocab,
+                     float* out_llr,
+                     int32_t* out_best_id) {
+  const int32_t a = std::max<int32_t>(0, std::min<int32_t>(t20 - 1, a20));
+  const int32_t b = std::max<int32_t>(a + 1, std::min<int32_t>(t20, b20));
+  const int32_t max_valid = vocab - 2;  // exclude blank(0), boundary(1), foreign(vocab-1)
+  float exp_peak = -1e30f;
+  float best_peak = -1e30f;
+  int32_t best_id = -1;
+  for (int32_t j = 2; j <= max_valid; ++j) {
+    float peak = -1e30f;
+    for (int32_t t = a; t < b; ++t) {
+      const float v = log_probs[static_cast<size_t>(t) * vocab + j];
+      if (v > peak) peak = v;
+    }
+    if (j == expected_id) {
+      exp_peak = peak;
+    } else if (peak > best_peak) {
+      best_peak = peak;
+      best_id = j;
+    }
+  }
+  *out_llr = best_peak - exp_peak;
+  *out_best_id = best_id;
+}
+
+}  // namespace
+
+WordVerifier::~WordVerifier() {
+  Cleanup();
+}
+
+void WordVerifier::Cleanup() {
+  std::lock_guard<std::mutex> lock(verify_mu_);
+  if (api_) {
+    if (cpu_mem_) {
+      api_->ReleaseMemoryInfo(cpu_mem_);
+      cpu_mem_ = nullptr;
+    }
+    if (session_) {
+      api_->ReleaseSession(session_);
+      session_ = nullptr;
+    }
+    if (opts_) {
+      api_->ReleaseSessionOptions(opts_);
+      opts_ = nullptr;
+    }
+  }
+  api_ = nullptr;
+}
+
+void WordVerifier::BuildConfusionTable(const std::string& tokens_utf8) {
+  std::memset(confusion_, 0, sizeof(confusion_));
+  std::memset(is_short_vowel_, 0, sizeof(is_short_vowel_));
+
+  const auto cps = SplitUtf8Codepoints(tokens_utf8);
+  std::unordered_map<std::string, int> ch_to_id;
+  for (size_t i = 0; i < cps.size(); ++i) {
+    const int id = static_cast<int>(i + 1);
+    if (id < 64) {
+      ch_to_id[cps[i]] = id;
+    }
+  }
+
+  for (const char* sv : {"a", "i", "u"}) {
+    auto it = ch_to_id.find(sv);
+    if (it != ch_to_id.end()) is_short_vowel_[it->second] = true;
+  }
+
+  struct Group {
+    const char* sounds;
+    uint8_t cls;
+  };
+  // Exact confusion groups from upstream `packages/tilawa-core/src/engine/pronunciation.ts`.
+  static const Group kGroups[] = {
+      {"قك", TILAWA_SLIP_CONSONANT},
+      {"صس", TILAWA_SLIP_CONSONANT},
+      {"ضد", TILAWA_SLIP_CONSONANT},
+      {"طت", TILAWA_SLIP_CONSONANT},
+      {"حه", TILAWA_SLIP_CONSONANT},
+      {"عء", TILAWA_SLIP_CONSONANT},
+      {"ذزد", TILAWA_SLIP_CONSONANT},
+      {"ثست", TILAWA_SLIP_CONSONANT},
+      {"ظذزض", TILAWA_SLIP_CONSONANT},
+      {"خحغ", TILAWA_SLIP_CONSONANT},
+      {"شس", TILAWA_SLIP_CONSONANT},
+      {"aiu", TILAWA_SLIP_SHORT_VOWEL},
+      {"AIU", TILAWA_SLIP_LONG_VOWEL},
+      {"Aa", TILAWA_SLIP_VOWEL_LENGTH},
+      {"Ii", TILAWA_SLIP_VOWEL_LENGTH},
+      {"Uu", TILAWA_SLIP_VOWEL_LENGTH},
+  };
+
+  for (const auto& g : kGroups) {
+    const auto g_cps = SplitUtf8Codepoints(g.sounds);
+    for (const auto& a : g_cps) {
+      auto ita = ch_to_id.find(a);
+      if (ita == ch_to_id.end()) continue;
+      for (const auto& b : g_cps) {
+        if (a == b) continue;
+        auto itb = ch_to_id.find(b);
+        if (itb == ch_to_id.end()) continue;
+        if (confusion_[ita->second][itb->second] == TILAWA_SLIP_NONE) {
+          confusion_[ita->second][itb->second] = g.cls;
+        }
+      }
+    }
+  }
+}
+
+bool WordVerifier::Init(const OrtApi* api,
+                        OrtEnv* env,
+                        const ModelManifest& manifest,
+                        const std::string& model_path,
+                        const std::string& optimized_ort_path,
+                        int num_threads,
+                        std::string* err) {
+  Cleanup();
+  if (!api || !env) {
+    if (err) *err = "WordVerifier::Init requires active OrtApi and OrtEnv";
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(verify_mu_);
+  api_ = api;
+  vocab_ = manifest.vocab;
+  BuildConfusionTable(manifest.tokens);
+
+  OrtStatus* st = api_->CreateSessionOptions(&opts_);
+  if (st) {
+    if (err) *err = "Verifier CreateSessionOptions: " + ConsumeStatus(api_, st);
+    api_ = nullptr;
+    return false;
+  }
+
+  const int threads = num_threads > 0 ? num_threads : 1;
+  const bool is_ort_model = EndsWith(model_path, ".ort");
+  const bool save_ort_cache = !is_ort_model && !optimized_ort_path.empty();
+  const std::string ort_tmp_path =
+      save_ort_cache ? (optimized_ort_path + ".part") : std::string();
+
+  (void)ConsumeStatus(api_, api_->SetIntraOpNumThreads(opts_, threads));
+  (void)ConsumeStatus(api_, api_->SetInterOpNumThreads(opts_, 1));
+  (void)ConsumeStatus(api_, api_->SetSessionExecutionMode(opts_, ORT_SEQUENTIAL));
+  if (is_ort_model) {
+    (void)ConsumeStatus(api_, api_->SetSessionGraphOptimizationLevel(opts_, ORT_DISABLE_ALL));
+    (void)ConsumeStatus(
+        api_, api_->AddSessionConfigEntry(opts_, "session.load_model_format", "ORT"));
+  } else {
+    (void)ConsumeStatus(api_, api_->SetSessionGraphOptimizationLevel(opts_, ORT_ENABLE_ALL));
+    if (save_ort_cache) {
+      (void)ConsumeStatus(
+          api_, api_->AddSessionConfigEntry(opts_, "session.save_model_format", "ORT"));
+      (void)ConsumeStatus(api_, api_->SetOptimizedModelFilePath(opts_, ort_tmp_path.c_str()));
+    }
+  }
+  (void)ConsumeStatus(
+      api_, api_->AddSessionConfigEntry(opts_, "session.intra_op.allow_spinning", "0"));
+  (void)ConsumeStatus(
+      api_, api_->AddSessionConfigEntry(opts_, "session.inter_op.allow_spinning", "0"));
+  (void)ConsumeStatus(
+      api_, api_->AddSessionConfigEntry(opts_, "session.set_denormal_as_zero", "1"));
+
+  st = api_->CreateSession(env, model_path.c_str(), opts_, &session_);
+  if (st) {
+    if (save_ort_cache) {
+      std::remove(ort_tmp_path.c_str());
+    }
+    if (err) *err = "Verifier CreateSession: " + ConsumeStatus(api_, st);
+    api_->ReleaseSessionOptions(opts_);
+    opts_ = nullptr;
+    api_ = nullptr;
+    return false;
+  }
+  if (save_ort_cache) {
+    if (std::rename(ort_tmp_path.c_str(), optimized_ort_path.c_str()) != 0) {
+      std::remove(ort_tmp_path.c_str());
+    }
+  }
+
+  st = api_->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &cpu_mem_);
+  if (st) {
+    if (err) *err = "Verifier CreateCpuMemoryInfo: " + ConsumeStatus(api_, st);
+    api_->ReleaseSession(session_);
+    session_ = nullptr;
+    api_->ReleaseSessionOptions(opts_);
+    opts_ = nullptr;
+    api_ = nullptr;
+    return false;
+  }
+
+  return true;
+}
+
+int32_t WordVerifier::Verify(const float* raw_fbank,
+                             int32_t t10,
+                             const uint8_t* target_ids,
+                             int32_t total_len,
+                             int32_t cur_start,
+                             int32_t cur_len,
+                             bool paused_after,
+                             bool check_consonants,
+                             float short_vowel_need,
+                             float other_need,
+                             TilawaVerifyResult* out_result) {
+  if (!out_result) return -1;
+  std::memset(out_result, 0, sizeof(*out_result));
+  out_result->phoneme_index = -1;
+  out_result->expected_id = -1;
+  out_result->observed_id = -1;
+
+  if (!raw_fbank || !target_ids || total_len <= 0 || cur_len <= 0 ||
+      cur_start < 0 || cur_start + cur_len > total_len) {
+    out_result->status = -1;
+    return -1;
+  }
+  if (t10 < kMinCrop10ms || t10 > kMaxCrop10ms) {
+    out_result->status = 2;  // skipped
+    return 2;
+  }
+
+  std::lock_guard<std::mutex> lock(verify_mu_);
+  if (!api_ || !session_ || !cpu_mem_) {
+    out_result->status = 2;  // verifier not loaded
+    return 2;
+  }
+
+  const int64_t t_start = NowUs();
+
+  std::vector<float> norm(static_cast<size_t>(t10) * kMelBins);
+  NormalizeCropFbank(raw_fbank, t10, norm.data());
+
+  int64_t fbank_shape[3] = {1, t10, kMelBins};
+  int64_t len_val = t10;
+  int64_t len_shape[1] = {1};
+
+  OrtValue* fbank_tensor = nullptr;
+  OrtValue* len_tensor = nullptr;
+  OrtStatus* st = api_->CreateTensorWithDataAsOrtValue(
+      cpu_mem_,
+      norm.data(),
+      norm.size() * sizeof(float),
+      fbank_shape,
+      3,
+      ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+      &fbank_tensor);
+  if (st) {
+    (void)ConsumeStatus(api_, st);
+    out_result->status = -1;
+    return -1;
+  }
+
+  st = api_->CreateTensorWithDataAsOrtValue(
+      cpu_mem_,
+      &len_val,
+      sizeof(int64_t),
+      len_shape,
+      1,
+      ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+      &len_tensor);
+  if (st) {
+    (void)ConsumeStatus(api_, st);
+    api_->ReleaseValue(fbank_tensor);
+    out_result->status = -1;
+    return -1;
+  }
+
+  const char* in_names[2] = {"fbank", "lengths"};
+  const OrtValue* in_vals[2] = {fbank_tensor, len_tensor};
+  const char* out_names[2] = {"log_probs", "lengths_20ms"};
+  OrtValue* out_vals[2] = {nullptr, nullptr};
+
+  st = api_->Run(session_, nullptr, in_names, in_vals, 2, out_names, 2, out_vals);
+  api_->ReleaseValue(fbank_tensor);
+  api_->ReleaseValue(len_tensor);
+
+  if (st) {
+    (void)ConsumeStatus(api_, st);
+    if (out_vals[0]) api_->ReleaseValue(out_vals[0]);
+    if (out_vals[1]) api_->ReleaseValue(out_vals[1]);
+    out_result->status = -1;
+    return -1;
+  }
+
+  void* lp_raw = nullptr;
+  st = api_->GetTensorMutableData(out_vals[0], &lp_raw);
+  if (st || !lp_raw) {
+    if (st) (void)ConsumeStatus(api_, st);
+    api_->ReleaseValue(out_vals[0]);
+    if (out_vals[1]) api_->ReleaseValue(out_vals[1]);
+    out_result->status = -1;
+    return -1;
+  }
+
+  int32_t t20 = 0;
+  if (out_vals[1]) {
+    void* l20_raw = nullptr;
+    if (!api_->GetTensorMutableData(out_vals[1], &l20_raw) && l20_raw) {
+      t20 = static_cast<int32_t>(*static_cast<const int64_t*>(l20_raw));
+    }
+  }
+  if (t20 <= 0) {
+    OrtTensorTypeAndShapeInfo* info = nullptr;
+    if (!api_->GetTensorTypeAndShape(out_vals[0], &info) && info) {
+      size_t elems = 0;
+      (void)ConsumeStatus(api_, api_->GetTensorShapeElementCount(info, &elems));
+      api_->ReleaseTensorTypeAndShapeInfo(info);
+      t20 = static_cast<int32_t>(elems) / vocab_;
+    }
+  }
+
+  const float* log_probs = static_cast<const float*>(lp_raw);
+  std::vector<std::pair<int32_t, int32_t>> spans;
+  const bool aligned =
+      CtcViterbiAlign20ms(log_probs, t20, target_ids, total_len, vocab_, &spans);
+
+  const float sv_need =
+      (short_vowel_need > 0.0f) ? short_vowel_need : kDefaultShortVowelNeed;
+  const float oth_need = (other_need > 0.0f) ? other_need : kDefaultOtherNeed;
+
+  int32_t best_cls = TILAWA_SLIP_NONE;
+  int32_t best_ci = -1;
+  int32_t best_exp = -1;
+  int32_t best_obs = -1;
+  float best_llr = -1e30f;
+
+  if (aligned) {
+    for (int32_t ci = 0; ci < cur_len; ++ci) {
+      const int32_t exp_id = static_cast<int32_t>(target_ids[cur_start + ci]);
+      if (exp_id < 2 || exp_id >= 64) continue;
+      // Waqf safety: pausing on a word legitimately drops its final short vowel to sukun.
+      if (ci == cur_len - 1 && is_short_vowel_[exp_id] && paused_after) {
+        continue;
+      }
+      const auto [a20, b20] = spans[cur_start + ci];
+      float llr = 0.0f;
+      int32_t obs_id = -1;
+      WordCtcPhoneLlr(log_probs, t20, a20, b20, exp_id, vocab_, &llr, &obs_id);
+      if (obs_id < 2 || obs_id >= 64) continue;
+      const uint8_t cls = confusion_[exp_id][obs_id];
+      if (cls == TILAWA_SLIP_NONE) continue;
+      if (cls == TILAWA_SLIP_CONSONANT && !check_consonants) continue;
+      const float need = (cls == TILAWA_SLIP_SHORT_VOWEL) ? sv_need : oth_need;
+      if (llr < need) continue;
+      if (best_cls == TILAWA_SLIP_NONE || llr > best_llr) {
+        best_cls = cls;
+        best_ci = ci;
+        best_exp = exp_id;
+        best_obs = obs_id;
+        best_llr = llr;
+      }
+    }
+  }
+
+  api_->ReleaseValue(out_vals[0]);
+  if (out_vals[1]) api_->ReleaseValue(out_vals[1]);
+
+  out_result->infer_us = NowUs() - t_start;
+  if (!aligned) {
+    out_result->status = 2;  // skipped (unalignable crop)
+    return 2;
+  }
+  if (best_cls != TILAWA_SLIP_NONE) {
+    out_result->status = 1;
+    out_result->slip_class = best_cls;
+    out_result->phoneme_index = best_ci;
+    out_result->expected_id = best_exp;
+    out_result->observed_id = best_obs;
+    out_result->llr = best_llr;
+    return 1;
+  }
+  out_result->status = 0;
+  return 0;
+}
+
+}  // namespace tilawa

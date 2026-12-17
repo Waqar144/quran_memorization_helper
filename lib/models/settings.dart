@@ -36,6 +36,8 @@ class Settings extends ChangeNotifier {
   bool _colorMutashabihat = true;
   bool _reflowMode = false;
   bool _enableMistakeDetection = false;
+  bool _enableWordVerifier = false;
+  bool _enableSimilarLetterCheck = false;
   bool _enableMistakeClipReport = false;
   TemporaryState temporaryState = TemporaryState();
 
@@ -116,6 +118,24 @@ class Settings extends ChangeNotifier {
     }
   }
 
+  bool get enableWordVerifier => _enableWordVerifier;
+  set enableWordVerifier(bool s) {
+    if (s != _enableWordVerifier) {
+      _enableWordVerifier = s;
+      notifyListeners();
+      persist();
+    }
+  }
+
+  bool get enableSimilarLetterCheck => _enableSimilarLetterCheck;
+  set enableSimilarLetterCheck(bool s) {
+    if (s != _enableSimilarLetterCheck) {
+      _enableSimilarLetterCheck = s;
+      notifyListeners();
+      persist();
+    }
+  }
+
   bool get enableMistakeClipReport => _enableMistakeClipReport;
   set enableMistakeClipReport(bool s) {
     if (s != _enableMistakeClipReport) {
@@ -139,6 +159,8 @@ class Settings extends ChangeNotifier {
       'reflowMode': _reflowMode,
       'fontSize': _fontSize,
       'enableMistakeDetection': _enableMistakeDetection,
+      'enableWordVerifier': _enableWordVerifier,
+      'enableSimilarLetterCheck': _enableSimilarLetterCheck,
       'enableMistakeClipReport': _enableMistakeClipReport,
     };
   }
@@ -153,6 +175,8 @@ class Settings extends ChangeNotifier {
     _mushaf = Mushaf.values[json["mushaf"] ?? Mushaf.Indopak16Line.index];
     _reflowMode = json["reflowMode"] ?? false;
     _enableMistakeDetection = json["enableMistakeDetection"] ?? false;
+    _enableWordVerifier = json["enableWordVerifier"] ?? false;
+    _enableSimilarLetterCheck = json["enableSimilarLetterCheck"] ?? false;
     _enableMistakeClipReport = json["enableMistakeClipReport"] ?? false;
     _fontSize = json["fontSize"] ?? _minFontSize;
     if (_fontSize < _minFontSize) {

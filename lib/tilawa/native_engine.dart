@@ -61,6 +61,127 @@ class NativeEngineStats {
   });
 }
 
+final class _NativeVerifyResult extends ffi.Struct {
+  @ffi.Int32()
+  external int status;
+  @ffi.Int32()
+  external int slipClass;
+  @ffi.Int32()
+  external int phonemeIndex;
+  @ffi.Int32()
+  external int expectedId;
+  @ffi.Int32()
+  external int observedId;
+  @ffi.Float()
+  external double llr;
+  @ffi.Int64()
+  external int inferUs;
+}
+
+enum TilawaSlipClass {
+  none,
+  shortVowel,
+  longVowel,
+  vowelLength,
+  consonant;
+
+  static TilawaSlipClass fromNative(int code) {
+    return switch (code) {
+      1 => TilawaSlipClass.shortVowel,
+      2 => TilawaSlipClass.longVowel,
+      3 => TilawaSlipClass.vowelLength,
+      4 => TilawaSlipClass.consonant,
+      _ => TilawaSlipClass.none,
+    };
+  }
+
+  String get triggerSuffix => switch (this) {
+    TilawaSlipClass.none => 'none',
+    TilawaSlipClass.shortVowel => 'short_vowel',
+    TilawaSlipClass.longVowel => 'long_vowel',
+    TilawaSlipClass.vowelLength => 'vowel_length',
+    TilawaSlipClass.consonant => 'consonant',
+  };
+
+  String get displayLabel => switch (this) {
+    TilawaSlipClass.none => '',
+    TilawaSlipClass.shortVowel => 'Tashkeel mistake',
+    TilawaSlipClass.longVowel => 'Long vowel mistake',
+    TilawaSlipClass.vowelLength => 'Madd length mistake',
+    TilawaSlipClass.consonant => 'Letter mistake',
+  };
+}
+
+class WordVerifyResult {
+  /// 0 = clean, 1 = slip found, 2 = skipped, -1 = error
+  final int status;
+  final TilawaSlipClass slipClass;
+  final int phonemeIndex;
+  final int expectedId;
+  final int observedId;
+  final double llr;
+  final int inferUs;
+
+  const WordVerifyResult({
+    required this.status,
+    required this.slipClass,
+    required this.phonemeIndex,
+    required this.expectedId,
+    required this.observedId,
+    required this.llr,
+    required this.inferUs,
+  });
+
+  bool get isSlip => status == 1 && slipClass != TilawaSlipClass.none;
+
+  /// Formats a specific human-readable label describing the exact tashkeel,
+  /// madd, or letter mistake (e.g. `Tashkeel (Kasra → Fatha)`, `Shortened madd`,
+  /// `Extra madd`, `Letter (ح → ه)`).
+  String formatLabel(List<String> tokens) {
+    String? tok(int id) =>
+        (id >= 1 && id <= tokens.length) ? tokens[id - 1] : null;
+    final exp = tok(expectedId);
+    final obs = tok(observedId);
+    const lri = '\u2066';
+    const pdi = '\u2069';
+
+    switch (slipClass) {
+      case TilawaSlipClass.none:
+        return '';
+      case TilawaSlipClass.shortVowel:
+        const names = {'a': 'Fatha', 'i': 'Kasra', 'u': 'Damma'};
+        final e = names[exp];
+        final o = names[obs];
+        if (e != null && o != null) return 'Tashkeel ($e → $o)';
+        return 'Tashkeel mistake';
+      case TilawaSlipClass.longVowel:
+        const letters = {'A': 'ا', 'I': 'ي', 'U': 'و'};
+        final e = letters[exp];
+        final o = letters[obs];
+        if (e != null && o != null) {
+          return 'Long vowel ($lri$e$pdi → $lri$o$pdi)';
+        }
+        return 'Long vowel mistake';
+      case TilawaSlipClass.vowelLength:
+        const isLong = {'A', 'I', 'U'};
+        if (exp != null && obs != null) {
+          if (isLong.contains(exp) && !isLong.contains(obs)) {
+            return 'Shortened madd';
+          }
+          if (!isLong.contains(exp) && isLong.contains(obs)) {
+            return 'Extra madd';
+          }
+        }
+        return 'Madd length mistake';
+      case TilawaSlipClass.consonant:
+        if (exp != null && obs != null) {
+          return 'Letter ($lri$exp$pdi → $lri$obs$pdi)';
+        }
+        return 'Letter mistake';
+    }
+  }
+}
+
 class NativeStepEvent {
   final int fbankUs;
   final int gatherUs;
@@ -188,6 +309,56 @@ typedef _CopyRecentPcm16Dart =
       ffi.Pointer<ffi.Int16> outPcm,
     );
 
+typedef _LoadVerifierNative =
+    ffi.Int32 Function(
+      ffi.Pointer<_TilawaEngineOpaque> engine,
+      ffi.Pointer<ffi.Uint8> modelPath,
+      ffi.Pointer<ffi.Uint8> optimizedOrtPath,
+      ffi.Int32 numThreads,
+      ffi.Pointer<ffi.Uint8> errBuf,
+      ffi.Int32 errBufLen,
+    );
+typedef _LoadVerifierDart =
+    int Function(
+      ffi.Pointer<_TilawaEngineOpaque> engine,
+      ffi.Pointer<ffi.Uint8> modelPath,
+      ffi.Pointer<ffi.Uint8> optimizedOrtPath,
+      int numThreads,
+      ffi.Pointer<ffi.Uint8> errBuf,
+      int errBufLen,
+    );
+
+typedef _VerifyWordNative =
+    ffi.Int32 Function(
+      ffi.Pointer<_TilawaEngineOpaque> engine,
+      ffi.Int32 cropStartFrame40,
+      ffi.Int32 cropEndFrame40,
+      ffi.Pointer<ffi.Uint8> targetIds,
+      ffi.Int32 totalLen,
+      ffi.Int32 curStart,
+      ffi.Int32 curLen,
+      ffi.Int32 pausedAfter,
+      ffi.Int32 checkConsonants,
+      ffi.Float shortVowelNeed,
+      ffi.Float otherNeed,
+      ffi.Pointer<_NativeVerifyResult> outResult,
+    );
+typedef _VerifyWordDart =
+    int Function(
+      ffi.Pointer<_TilawaEngineOpaque> engine,
+      int cropStartFrame40,
+      int cropEndFrame40,
+      ffi.Pointer<ffi.Uint8> targetIds,
+      int totalLen,
+      int curStart,
+      int curLen,
+      int pausedAfter,
+      int checkConsonants,
+      double shortVowelNeed,
+      double otherNeed,
+      ffi.Pointer<_NativeVerifyResult> outResult,
+    );
+
 class _TilawaBindings {
   static _TilawaBindings? _cached;
 
@@ -203,6 +374,8 @@ class _TilawaBindings {
   final _PushPcm16Dart pushPcm16;
   final _GetStatsDart getStats;
   final _CopyRecentPcm16Dart copyRecentPcm16;
+  final _LoadVerifierDart loadVerifier;
+  final _VerifyWordDart verifyWord;
 
   _TilawaBindings._(ffi.DynamicLibrary lib)
     : alloc = lib.lookupFunction<_AllocNative, _AllocDart>('tilawa_alloc'),
@@ -235,7 +408,14 @@ class _TilawaBindings {
       copyRecentPcm16 = lib
           .lookupFunction<_CopyRecentPcm16Native, _CopyRecentPcm16Dart>(
             'tilawa_engine_copy_recent_pcm16',
-          );
+          ),
+      loadVerifier = lib
+          .lookupFunction<_LoadVerifierNative, _LoadVerifierDart>(
+            'tilawa_engine_load_verifier',
+          ),
+      verifyWord = lib.lookupFunction<_VerifyWordNative, _VerifyWordDart>(
+        'tilawa_engine_verify_word',
+      );
 
   static _TilawaBindings load({String? libPath}) {
     if (_cached != null && libPath == null) return _cached!;
@@ -286,9 +466,13 @@ class _TilawaBindings {
 /// Manages a native C++ TilawaEngine instance (Fbank + VAD + ORT C API + CTC worker).
 class NativeTilawaEngine {
   final _TilawaBindings _b;
+  final String? _engineLibPath;
   ffi.Pointer<_TilawaEngineOpaque> _handle;
   final int numThreads;
   final bool useXnnpack;
+  bool _verifierLoaded = false;
+  int _inFlightBgCalls = 0;
+  bool _disposePending = false;
 
   ReceivePort? _port;
   StreamSubscription<dynamic>? _portSub;
@@ -307,10 +491,12 @@ class NativeTilawaEngine {
     this._handle, {
     required this.numThreads,
     required this.useXnnpack,
-  });
+    String? engineLibPath,
+  }) : _engineLibPath = engineLibPath;
 
   int get handleAddress => _handle.address;
-  bool get isDisposed => _handle == ffi.nullptr;
+  bool get isDisposed => _handle == ffi.nullptr || _disposePending;
+  bool get verifierLoaded => _verifierLoaded;
 
   /// Creates the native engine on a background isolate so model loading (~1s) doesn't jank UI.
   static Future<NativeTilawaEngine> create({
@@ -378,7 +564,138 @@ class NativeTilawaEngine {
       ffi.Pointer<_TilawaEngineOpaque>.fromAddress(handleAddr),
       numThreads: numThreads,
       useXnnpack: useXnnpack,
+      engineLibPath: engineLibPath,
     );
+  }
+
+  /// Loads the v5 word-microscope verifier onto this engine on a background isolate.
+  Future<void> loadVerifier({
+    required String modelPath,
+    String? optimizedOrtPath,
+    int numThreads = 1,
+  }) async {
+    if (isDisposed) throw StateError('Engine disposed');
+    final handleAddr = _handle.address;
+    final libPath = _engineLibPath;
+    _inFlightBgCalls++;
+    try {
+      await Isolate.run(() {
+        final bg = _TilawaBindings.load(libPath: libPath);
+        final h = ffi.Pointer<_TilawaEngineOpaque>.fromAddress(handleAddr);
+        final pModel = bg.toCString(modelPath);
+        final pOpt =
+            (optimizedOrtPath != null && optimizedOrtPath.isNotEmpty)
+                ? bg.toCString(optimizedOrtPath)
+                : ffi.nullptr.cast<ffi.Uint8>();
+        const errLen = 512;
+        final pErr = bg.alloc(errLen).cast<ffi.Uint8>();
+        try {
+          final rc = bg.loadVerifier(h, pModel, pOpt, numThreads, pErr, errLen);
+          if (rc != 0) {
+            throw StateError(
+              'Verifier load failed: ${bg.readCString(pErr, errLen)}',
+            );
+          }
+        } finally {
+          bg.free(pModel.cast());
+          if (pOpt != ffi.nullptr) bg.free(pOpt.cast());
+          bg.free(pErr.cast());
+        }
+      });
+      if (!isDisposed) {
+        _verifierLoaded = true;
+      }
+    } finally {
+      _inFlightBgCalls--;
+      if (_disposePending && _inFlightBgCalls == 0) {
+        _finalizeDispose();
+      }
+    }
+  }
+
+  /// Runs the loaded word verifier off the UI isolate on the engine's rolling
+  /// 10 ms fbank history for `[cropStartFrame40, cropEndFrame40)`.
+  Future<WordVerifyResult> verifyWord({
+    required int cropStartFrame40,
+    required int cropEndFrame40,
+    required Uint8List targetIds,
+    required int curStart,
+    required int curLen,
+    required bool pausedAfter,
+    bool checkConsonants = true,
+    double shortVowelNeed = 0.0,
+    double otherNeed = 0.0,
+  }) async {
+    if (isDisposed || !_verifierLoaded || targetIds.isEmpty) {
+      return const WordVerifyResult(
+        status: 2,
+        slipClass: TilawaSlipClass.none,
+        phonemeIndex: -1,
+        expectedId: -1,
+        observedId: -1,
+        llr: 0,
+        inferUs: 0,
+      );
+    }
+    final handleAddr = _handle.address;
+    final libPath = _engineLibPath;
+    final idsCopy = Uint8List.fromList(targetIds);
+    _inFlightBgCalls++;
+    try {
+      final raw = await Isolate.run(() {
+        final bg = _TilawaBindings.load(libPath: libPath);
+        final h = ffi.Pointer<_TilawaEngineOpaque>.fromAddress(handleAddr);
+        final pIds = bg.alloc(idsCopy.length).cast<ffi.Uint8>();
+        final pOut =
+            bg
+                .alloc(ffi.sizeOf<_NativeVerifyResult>())
+                .cast<_NativeVerifyResult>();
+        try {
+          pIds.asTypedList(idsCopy.length).setAll(0, idsCopy);
+          bg.verifyWord(
+            h,
+            cropStartFrame40,
+            cropEndFrame40,
+            pIds,
+            idsCopy.length,
+            curStart,
+            curLen,
+            pausedAfter ? 1 : 0,
+            checkConsonants ? 1 : 0,
+            shortVowelNeed,
+            otherNeed,
+            pOut,
+          );
+          final r = pOut.ref;
+          return (
+            r.status,
+            r.slipClass,
+            r.phonemeIndex,
+            r.expectedId,
+            r.observedId,
+            r.llr,
+            r.inferUs,
+          );
+        } finally {
+          bg.free(pIds.cast());
+          bg.free(pOut.cast());
+        }
+      });
+      return WordVerifyResult(
+        status: raw.$1,
+        slipClass: TilawaSlipClass.fromNative(raw.$2),
+        phonemeIndex: raw.$3,
+        expectedId: raw.$4,
+        observedId: raw.$5,
+        llr: raw.$6,
+        inferUs: raw.$7,
+      );
+    } finally {
+      _inFlightBgCalls--;
+      if (_disposePending && _inFlightBgCalls == 0) {
+        _finalizeDispose();
+      }
+    }
   }
 
   /// Starts the C++ worker thread and routes decoded steps to [onStep].
@@ -516,6 +833,16 @@ class NativeTilawaEngine {
 
   void dispose() {
     stop();
+    _verifierLoaded = false;
+    if (_inFlightBgCalls > 0) {
+      _disposePending = true;
+      return;
+    }
+    _finalizeDispose();
+  }
+
+  void _finalizeDispose() {
+    _disposePending = false;
     if (_handle != ffi.nullptr) {
       _b.destroy(_handle);
       _handle = ffi.nullptr;

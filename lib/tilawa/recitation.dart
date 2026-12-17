@@ -45,6 +45,10 @@ class RecitationFlaggedWord {
   /// Optional live follower diagnostics captured with [audioClip] (temporary).
   final MistakeClipDiagnostics? diagnostics;
 
+  /// Optional human-readable slip reason (e.g. 'Vowel slip', 'Letter slip')
+  /// when flagged by the second-pass word verifier.
+  final String? slipLabel;
+
   const RecitationFlaggedWord({
     required this.ayahIdx,
     required this.wordIdx,
@@ -53,6 +57,7 @@ class RecitationFlaggedWord {
     this.isManualMark = false,
     this.audioClip,
     this.diagnostics,
+    this.slipLabel,
   });
 
   @override
@@ -231,6 +236,8 @@ class Recitation extends ChangeNotifier {
 
   Timer? _samplesTimer;
   Timer? _pauseVerifyTimer;
+  Future<void>? _verifierLoadFuture;
+  Future<void>? _verifierChain;
   final Map<int, Int16List> _mistakeClips = {};
   final Map<int, MistakeClipDiagnostics> _mistakeDiagnostics = {};
   final Set<(int, int)> _manualMarks = {};
@@ -381,17 +388,66 @@ class Recitation extends ChangeNotifier {
     }
   }
 
+  Future<void> _ensureVerifierLoaded() async {
+    final eng = _engine;
+    if (eng == null || eng.verifierLoaded) return;
+    final pending = _verifierLoadFuture;
+    if (pending != null) return pending;
+    final future = _doLoadVerifier(eng);
+    _verifierLoadFuture = future;
+    return future.whenComplete(() {
+      if (_verifierLoadFuture == future) _verifierLoadFuture = null;
+    });
+  }
+
+  Future<void> _doLoadVerifier(NativeTilawaEngine eng) async {
+    final plan = await resolveVerifierLoadPlan();
+    try {
+      await eng.loadVerifier(
+        modelPath: plan.loadPath,
+        optimizedOrtPath: plan.saveOrtPath,
+        numThreads: 1,
+      );
+      if (plan.saveOrtPath != null) {
+        await markOptimizedVerifierReady(cleanupOnnxFile: plan.cleanupOnnxFile);
+      }
+    } catch (_) {
+      if (plan.saveOrtPath != null) rethrow;
+      await clearOptimizedVerifierCache();
+      final fallback = await resolveVerifierLoadPlan();
+      await eng.loadVerifier(
+        modelPath: fallback.loadPath,
+        optimizedOrtPath: fallback.saveOrtPath,
+        numThreads: 1,
+      );
+      if (fallback.saveOrtPath != null) {
+        await markOptimizedVerifierReady(
+          cleanupOnnxFile: fallback.cleanupOnnxFile,
+        );
+      }
+    }
+  }
+
   Future<bool> _begin(
     int hintAyah, {
     required int sessionGen,
     int? hintEndAyah,
     bool vadEnabled = true,
   }) async {
-    if (_engine == null || _reference == null || _manifest == null) {
+    final wantVerifier =
+        Settings.instance.enableMistakeDetection &&
+        Settings.instance.enableWordVerifier;
+    if (_engine == null ||
+        _reference == null ||
+        _manifest == null ||
+        (wantVerifier && !_engine!.verifierLoaded)) {
       _setStatus(RecitationStatus.loading);
     }
     try {
       await _ensureLoaded();
+      if (wantVerifier && sessionGen == _sessionGen) {
+        await _ensureVerifierLoaded();
+      }
     } catch (_) {
       if (status == RecitationStatus.loading) {
         _setStatus(RecitationStatus.idle);
@@ -511,6 +567,7 @@ class Recitation extends ChangeNotifier {
           bool isManualMark,
           Int16List? clip,
           MistakeClipDiagnostics? diag,
+          String? slipLabel,
         )>{};
     final hasQuranText = QuranText.instance.ayahCount() > 0;
 
@@ -526,12 +583,14 @@ class Recitation extends ChangeNotifier {
       final prev = merged[(ayah, appWord)];
       final clip = prev?.$4 ?? clips?[tilawaKey];
       final diag = prev?.$5 ?? diagnostics?[tilawaKey];
+      final slipLabel = prev?.$6 ?? follower.slipLabels[tilawaKey];
       merged[(ayah, appWord)] = (
         (prev?.$1 ?? false) || isMistake,
         (prev?.$2 ?? false) || isHint,
         prev?.$3 ?? false,
         clip,
         diag,
+        slipLabel,
       );
     }
 
@@ -558,6 +617,7 @@ class Recitation extends ChangeNotifier {
           true,
           clip,
           diag,
+          prev?.$6,
         );
       }
     }
@@ -578,6 +638,7 @@ class Recitation extends ChangeNotifier {
           isManualMark: merged[key]!.$3,
           audioClip: merged[key]!.$4,
           diagnostics: merged[key]!.$5,
+          slipLabel: merged[key]!.$6,
         ),
     ]);
   }
@@ -709,8 +770,60 @@ class Recitation extends ChangeNotifier {
     }
   }
 
+  void _enqueuePendingVerifierSites(WordFollower follower, int sessionGen) {
+    if (follower.pendingVerifierSites.isEmpty) return;
+    final sites = List<CompletedWordSite>.of(follower.pendingVerifierSites);
+    follower.pendingVerifierSites.clear();
+    final eng = _engine;
+    if (!Settings.instance.enableMistakeDetection ||
+        !Settings.instance.enableWordVerifier ||
+        eng == null ||
+        !eng.verifierLoaded) {
+      return;
+    }
+    for (final site in sites) {
+      late final Future<void> next;
+      next = (_verifierChain ?? Future<void>.value()).then((_) async {
+        if (sessionGen != _sessionGen || _follower != follower) return;
+        if (follower.mistakes.contains(site.wordKey) ||
+            follower.hinted.contains(site.wordKey)) {
+          return;
+        }
+        final res = await eng.verifyWord(
+          cropStartFrame40: site.cropStartFrame40,
+          cropEndFrame40: site.cropEndFrame40,
+          targetIds: site.targetIds,
+          curStart: site.curStart,
+          curLen: site.curLen,
+          pausedAfter: site.pausedAfter,
+          checkConsonants: Settings.instance.enableSimilarLetterCheck,
+        );
+        if (sessionGen != _sessionGen || _follower != follower) return;
+        if (res.isSlip) {
+          final trigger = 'verifier:${res.slipClass.triggerSuffix}';
+          final label =
+              _manifest != null
+                  ? res.formatLabel(_manifest!.tokens)
+                  : res.slipClass.displayLabel;
+          if (follower.recordVerifierSlip(
+            site.wordKey,
+            trigger,
+            label: label,
+          )) {
+            _captureClipsForNewMistakes(follower.mistakes);
+            _notifyRangeListenersForKeys(follower.lastChangedKeys);
+            notifyListeners();
+          }
+        }
+      }).whenComplete(() {
+        if (_verifierChain == next) _verifierChain = null;
+      });
+      _verifierChain = next;
+    }
+  }
+
   Future<RecitationSessionSummary?> stop({bool emitReview = true}) async {
-    _sessionGen++;
+    final stoppingGen = _sessionGen;
     _samplesTimer?.cancel();
     _samplesTimer = null;
     _pauseVerifyTimer?.cancel();
@@ -721,7 +834,13 @@ class Recitation extends ChangeNotifier {
     if (follower != null) {
       follower.flushPendingVerification();
       _captureClipsForNewMistakes(follower.mistakes);
+      _enqueuePendingVerifierSites(follower, stoppingGen);
+      final pendingVerify = _verifierChain;
+      if (pendingVerify != null) {
+        await pendingVerify;
+      }
     }
+    _sessionGen++;
     final summary =
         follower != null
             ? buildSessionSummary(
@@ -744,10 +863,10 @@ class Recitation extends ChangeNotifier {
     return summary;
   }
 
-  void _applyFollowerIds(List<int> ids) {
+  void _applyFollowerIds(List<int> ids, {List<int>? frames}) {
     final f = _follower;
     if (!active || f == null) return;
-    final changed = f.push(ids);
+    final changed = f.push(ids, frames: frames);
     if (f.locked && status == RecitationStatus.searching) {
       final p = f.current!;
       _lockStartKey = WordFollower.wordKey(p.ayah, p.basmala ? 0 : p.word);
@@ -784,8 +903,8 @@ class Recitation extends ChangeNotifier {
 
   /// Pushes decoded phoneme token IDs directly into the active follower in tests.
   @visibleForTesting
-  void debugPushPhonemes(List<int> ids) {
-    _applyFollowerIds(ids);
+  void debugPushPhonemes(List<int> ids, {List<int>? frames}) {
+    _applyFollowerIds(ids, frames: frames);
   }
 
   void _onNativeStep(NativeStepEvent ev) {
@@ -797,6 +916,7 @@ class Recitation extends ChangeNotifier {
     final wbId = m.wordBoundaryId;
     final foreignId = m.foreignId;
     final ids = <int>[];
+    final frames = <int>[];
     for (final p in ev.phonemes) {
       if (kDebugMode && p.id >= 1 && p.id <= tokens.length) {
         if (phonemes.length >= 4096) phonemes.clear();
@@ -804,28 +924,37 @@ class Recitation extends ChangeNotifier {
       }
       if (p.id != wbId && p.id != foreignId) {
         ids.add(p.id);
+        frames.add(p.frame);
       }
     }
 
     final prevMistakeCount = f.mistakes.length;
-    _applyFollowerIds(ids);
+    _applyFollowerIds(ids, frames: frames);
     if (f.mistakes.length > prevMistakeCount) {
       _captureClipsForNewMistakes(f.mistakes);
     }
+    _enqueuePendingVerifierSites(f, _sessionGen);
 
     // Schedule a brief pause verification (~400ms of silence) so a mistake on
     // the final word of an ayah highlights immediately when the reciter pauses
     // instead of waiting until they start the next ayah.
     if (ids.isNotEmpty && f.locked && f.enableMistakeDetection) {
       _pauseVerifyTimer?.cancel();
+      final gen = _sessionGen;
       _pauseVerifyTimer = Timer(const Duration(milliseconds: 400), () {
         final curFollower = _follower;
-        if (!active || curFollower == null || !curFollower.locked) return;
+        if (!active ||
+            curFollower == null ||
+            !curFollower.locked ||
+            gen != _sessionGen) {
+          return;
+        }
         if (curFollower.verifyAtPause()) {
           _captureClipsForNewMistakes(curFollower.mistakes);
           _notifyRangeListenersForKeys(curFollower.lastChangedKeys);
           notifyListeners();
         }
+        _enqueuePendingVerifierSites(curFollower, gen);
       });
     }
   }

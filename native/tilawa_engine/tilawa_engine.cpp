@@ -17,6 +17,7 @@
 #include "spsc_ring.h"
 #include "third_party/dart/dart_api_dl.h"
 #include "vad.h"
+#include "word_verifier.h"
 
 namespace {
 
@@ -37,6 +38,8 @@ void CopyErr(char* buf, int32_t len, const std::string& msg) {
 struct TilawaEngine {
   static constexpr int kFeatRingFrames = 512;  // 5.12s of 10ms mel frames (power of 2)
   static constexpr int kFeatRingMask = kFeatRingFrames - 1;
+  static constexpr int kFbankHistFrames = 1024;  // 10.24s rolling 10ms fbank history for word verifier
+  static constexpr int kFbankHistMask = kFbankHistFrames - 1;
   static constexpr int kDrainChunk = 1600;     // 100 ms max drain per worker iteration
   static constexpr int kMaxStepPhonemes = 64;
   static constexpr uint32_t kHistoryCapacity = 16000 * 14;  // 14s rolling PCM16 (~448 KB)
@@ -45,6 +48,7 @@ struct TilawaEngine {
   tilawa::Fbank fbank;
   tilawa::AdaptiveVad vad;
   tilawa::OrtRunner runner;
+  tilawa::WordVerifier verifier;  // declared AFTER runner so ~WordVerifier runs while OrtEnv is alive
   tilawa::SpscFloatRing<65536> audio_ring;
 
   // Rolling 10s PCM16 history buffer for per-mistake review clip snapshots
@@ -52,6 +56,11 @@ struct TilawaEngine {
   std::vector<int16_t> history_pcm;
   uint32_t history_write = 0;
   uint32_t history_count = 0;
+
+  // Rolling 10.24s raw 10 ms fbank history for second-pass word verification
+  std::mutex fbank_hist_mu;
+  std::vector<float> fbank_hist;
+  int64_t fbank_hist_total = 0;
 
   // Fixed circular mel-frame ring (zero heap allocs)
   std::vector<float> feat_ring;
@@ -84,6 +93,7 @@ struct TilawaEngine {
 
   TilawaEngine()
       : history_pcm(kHistoryCapacity, 0),
+        fbank_hist(kFbankHistFrames * tilawa::kMels, 0.0f),
         feat_ring(kFeatRingFrames * tilawa::kMels, 0.0f) {}
 
   void ResetHistory() {
@@ -143,10 +153,67 @@ struct TilawaEngine {
     return static_cast<int32_t>(to_copy);
   }
 
+  void ResetFbankHistory() {
+    std::lock_guard<std::mutex> lock(fbank_hist_mu);
+    fbank_hist_total = 0;
+  }
+
+  void AppendFbankHistory(const float* frames, int n_frames) {
+    if (!frames || n_frames <= 0) return;
+    std::lock_guard<std::mutex> lock(fbank_hist_mu);
+    for (int i = 0; i < n_frames; ++i) {
+      const size_t slot = static_cast<size_t>((fbank_hist_total + i) & kFbankHistMask);
+      std::memcpy(fbank_hist.data() + slot * tilawa::kMels,
+                  frames + static_cast<size_t>(i) * tilawa::kMels,
+                  tilawa::kMels * sizeof(float));
+    }
+    fbank_hist_total += n_frames;
+  }
+
+  bool CopyFbankCrop(int32_t crop_start_frame40,
+                     int32_t crop_end_frame40,
+                     std::vector<float>* out,
+                     int32_t* out_t10) {
+    std::lock_guard<std::mutex> lock(fbank_hist_mu);
+    const int64_t total = fbank_hist_total;
+    if (total <= 0) return false;
+    const int64_t s10 = std::max<int64_t>(
+        0,
+        static_cast<int64_t>(crop_start_frame40) * 4 -
+            tilawa::WordVerifier::kStreamShift10ms -
+            tilawa::WordVerifier::kCropPad10ms);
+    const int64_t e10 = std::min<int64_t>(
+        total,
+        static_cast<int64_t>(crop_end_frame40) * 4 -
+            tilawa::WordVerifier::kStreamShift10ms +
+            tilawa::WordVerifier::kCropPad10ms);
+    const int64_t oldest = std::max<int64_t>(0, total - kFbankHistFrames);
+    if (s10 < oldest || e10 <= s10) return false;
+    const int64_t t10 = e10 - s10;
+    if (t10 < tilawa::WordVerifier::kMinCrop10ms ||
+        t10 > tilawa::WordVerifier::kMaxCrop10ms) {
+      return false;
+    }
+    out->resize(static_cast<size_t>(t10) * tilawa::kMels);
+    const int64_t start_slot = s10 & kFbankHistMask;
+    const int64_t first = std::min<int64_t>(t10, kFbankHistFrames - start_slot);
+    std::memcpy(out->data(),
+                fbank_hist.data() + static_cast<size_t>(start_slot) * tilawa::kMels,
+                static_cast<size_t>(first) * tilawa::kMels * sizeof(float));
+    if (first < t10) {
+      std::memcpy(out->data() + static_cast<size_t>(first) * tilawa::kMels,
+                  fbank_hist.data(),
+                  static_cast<size_t>(t10 - first) * tilawa::kMels * sizeof(float));
+    }
+    *out_t10 = static_cast<int32_t>(t10);
+    return true;
+  }
+
   void ResetProcessingState() {
     fbank.Reset();
     vad.Reset();
     runner.Reset();
+    ResetFbankHistory();
     feat_read = 0;
     feat_write = 0;
     feat_count = 0;
@@ -154,6 +221,7 @@ struct TilawaEngine {
   }
 
   void PushFramesIntoRing(const float* frames, int n_frames) {
+    AppendFbankHistory(frames, n_frames);
     for (int i = 0; i < n_frames; ++i) {
       if (feat_count == kFeatRingFrames) {
         // Drop oldest frame if full (should never happen unless stalled > 5s)
@@ -536,6 +604,76 @@ TILAWA_EXPORT int32_t tilawa_engine_copy_recent_pcm16(
     int16_t* out_pcm) {
   if (!engine) return 0;
   return engine->CopyRecentPcm16(max_samples, out_pcm);
+}
+
+TILAWA_EXPORT int32_t tilawa_engine_load_verifier(
+    TilawaEngine* engine,
+    const char* model_path,
+    const char* optimized_ort_path,
+    int32_t num_threads,
+    char* err_buf,
+    int32_t err_buf_len) {
+  if (!engine || !model_path) {
+    CopyErr(err_buf, err_buf_len, "engine and model_path must be non-null");
+    return -1;
+  }
+  const std::string opt_path =
+      optimized_ort_path ? std::string(optimized_ort_path) : std::string();
+  std::string err;
+  if (!engine->verifier.Init(
+          engine->runner.api(),
+          engine->runner.env(),
+          engine->manifest,
+          model_path,
+          opt_path,
+          num_threads,
+          &err)) {
+    CopyErr(err_buf, err_buf_len, err);
+    return -1;
+  }
+  return 0;
+}
+
+TILAWA_EXPORT int32_t tilawa_engine_verify_word(
+    TilawaEngine* engine,
+    int32_t crop_start_frame40,
+    int32_t crop_end_frame40,
+    const uint8_t* target_ids,
+    int32_t total_len,
+    int32_t cur_start,
+    int32_t cur_len,
+    int32_t paused_after,
+    int32_t check_consonants,
+    float short_vowel_need,
+    float other_need,
+    TilawaVerifyResult* out_result) {
+  if (!out_result) return -1;
+  std::memset(out_result, 0, sizeof(*out_result));
+  out_result->phoneme_index = -1;
+  out_result->expected_id = -1;
+  out_result->observed_id = -1;
+  if (!engine || !engine->verifier.ready()) {
+    out_result->status = 2;  // skipped
+    return 2;
+  }
+  std::vector<float> crop;
+  int32_t t10 = 0;
+  if (!engine->CopyFbankCrop(crop_start_frame40, crop_end_frame40, &crop, &t10)) {
+    out_result->status = 2;  // skipped
+    return 2;
+  }
+  return engine->verifier.Verify(
+      crop.data(),
+      t10,
+      target_ids,
+      total_len,
+      cur_start,
+      cur_len,
+      paused_after != 0,
+      check_consonants != 0,
+      short_vowel_need,
+      other_need,
+      out_result);
 }
 
 }  // extern "C"

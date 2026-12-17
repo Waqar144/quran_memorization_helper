@@ -52,6 +52,8 @@ class OrtRunner {
   int Step(DecodedPhoneme* out_phonemes, int max_out, StepTimingUs* timing, std::string* err);
 
   const ModelManifest& manifest() const { return manifest_; }
+  const OrtApi* api() const { return api_; }
+  OrtEnv* env() const { return env_; }
   bool using_xnnpack() const { return using_xnnpack_; }
   int num_threads() const { return num_threads_; }
 
