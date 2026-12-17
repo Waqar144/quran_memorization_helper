@@ -714,4 +714,77 @@ void main() {
       roCentered.dispose();
     },
   );
+
+  testWidgets(
+    'Toggling QuranLineWord.hidden schedules repaint without relayout or reshaping',
+    (tester) async {
+      const style = TextStyle(fontFamily: 'Al Mushaf', fontSize: 25);
+      const visibleWords = [
+        QuranLineWord(text: 'بِسْمِ', ayahIndex: 0, wordIndex: 0, spaceAfter: true),
+        QuranLineWord(text: 'اللَّهِ', ayahIndex: 0, wordIndex: 1),
+      ];
+      const hiddenWords = [
+        QuranLineWord(
+          text: 'بِسْمِ',
+          ayahIndex: 0,
+          wordIndex: 0,
+          spaceAfter: true,
+          hidden: true,
+        ),
+        QuranLineWord(
+          text: 'اللَّهِ',
+          ayahIndex: 0,
+          wordIndex: 1,
+          hidden: true,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        const Directionality(
+          textDirection: TextDirection.rtl,
+          child: SizedBox(
+            width: 360,
+            height: 60,
+            child: QuranLine(
+              words: visibleWords,
+              baseStyle: style,
+              lineHeight: 60,
+              centered: true,
+              allowScaleUp: false,
+            ),
+          ),
+        ),
+      );
+      final ro = tester.renderObject<RenderQuranLine>(find.byType(QuranLine));
+      expect(ro.debugNeedsPaint, isFalse);
+      final cachedBefore = QuranWordPainterCache.debugCachedCount;
+
+      // Toggle visible -> hidden: must markNeedsPaint without relayout or reshaping.
+      ro.updateProperties(
+        words: hiddenWords,
+        baseStyle: style,
+        lineHeight: 60,
+        centered: true,
+        allowScaleUp: false,
+      );
+      expect(ro.debugNeedsPaint, isTrue);
+      expect(ro.debugNeedsLayout, isFalse);
+      expect(QuranWordPainterCache.debugCachedCount, cachedBefore);
+
+      await tester.pump();
+      expect(ro.debugNeedsPaint, isFalse);
+
+      // Toggle hidden -> visible: must also markNeedsPaint without relayout.
+      ro.updateProperties(
+        words: visibleWords,
+        baseStyle: style,
+        lineHeight: 60,
+        centered: true,
+        allowScaleUp: false,
+      );
+      expect(ro.debugNeedsPaint, isTrue);
+      expect(ro.debugNeedsLayout, isFalse);
+      expect(QuranWordPainterCache.debugCachedCount, cachedBefore);
+    },
+  );
 }

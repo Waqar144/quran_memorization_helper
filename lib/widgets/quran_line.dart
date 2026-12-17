@@ -463,7 +463,8 @@ class RenderQuranLine extends RenderBox {
           oldW.spaceAfter != newW.spaceAfter) {
         anyLayoutChange = true;
       }
-      if (oldW.backgroundColor != newW.backgroundColor) {
+      if (oldW.backgroundColor != newW.backgroundColor ||
+          oldW.hidden != newW.hidden) {
         anyPaintChange = true;
       }
     }
