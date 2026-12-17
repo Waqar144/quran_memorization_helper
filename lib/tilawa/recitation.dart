@@ -246,7 +246,7 @@ class Recitation extends ChangeNotifier {
   final List<Timer> _clipFollowupTimers = [];
   final TilawaMicSession _mic = TilawaMicSession();
 
-  static const int _maxMistakeClips = 30;
+  static int get _maxMistakeClips => enableMistakeClipReport ? 150 : 200;
   static int get _immediateClipSamples =>
       enableMistakeClipReport ? 16000 * 8 + 8000 : 16000 * 4 + 8000; // 8.5s / 4.5s
   static int get _followupClipSamples =>

@@ -22,8 +22,9 @@ class WordVerifier {
   static constexpr int kMaxCrop10ms = 380;
   static constexpr int kCropPad10ms = 6;
   static constexpr int kStreamShift10ms = 8;
-  static constexpr float kDefaultShortVowelNeed = 6.0f;
-  static constexpr float kDefaultOtherNeed = 6.8f;
+  static constexpr float kDefaultShortVowelNeed = 7.1f;
+  static constexpr float kDefaultOtherNeed = 7.5f;
+  static constexpr float kDefaultVowelLengthNeed = 8.0f;
 
   WordVerifier() = default;
   ~WordVerifier();
@@ -71,6 +72,9 @@ class WordVerifier {
   int vocab_ = 38;
   uint8_t confusion_[64][64] = {};
   bool is_short_vowel_[64] = {};
+  int ha_id_ = -1;
+  int long_i_id_ = -1;
+  int long_u_id_ = -1;
 
   std::mutex verify_mu_;
 };

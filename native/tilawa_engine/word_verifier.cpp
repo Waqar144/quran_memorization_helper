@@ -201,6 +201,9 @@ void WordVerifier::Cleanup() {
 void WordVerifier::BuildConfusionTable(const std::string& tokens_utf8) {
   std::memset(confusion_, 0, sizeof(confusion_));
   std::memset(is_short_vowel_, 0, sizeof(is_short_vowel_));
+  ha_id_ = -1;
+  long_i_id_ = -1;
+  long_u_id_ = -1;
 
   const auto cps = SplitUtf8Codepoints(tokens_utf8);
   std::unordered_map<std::string, int> ch_to_id;
@@ -215,6 +218,9 @@ void WordVerifier::BuildConfusionTable(const std::string& tokens_utf8) {
     auto it = ch_to_id.find(sv);
     if (it != ch_to_id.end()) is_short_vowel_[it->second] = true;
   }
+  if (auto it = ch_to_id.find("ه"); it != ch_to_id.end()) ha_id_ = it->second;
+  if (auto it = ch_to_id.find("I"); it != ch_to_id.end()) long_i_id_ = it->second;
+  if (auto it = ch_to_id.find("U"); it != ch_to_id.end()) long_u_id_ = it->second;
 
   struct Group {
     const char* sounds;
@@ -466,6 +472,8 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
   const float sv_need =
       (short_vowel_need > 0.0f) ? short_vowel_need : kDefaultShortVowelNeed;
   const float oth_need = (other_need > 0.0f) ? other_need : kDefaultOtherNeed;
+  const float vl_need =
+      (other_need > 0.0f) ? other_need : kDefaultVowelLengthNeed;
 
   int32_t best_cls = TILAWA_SLIP_NONE;
   int32_t best_ci = -1;
@@ -477,9 +485,15 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
     for (int32_t ci = 0; ci < cur_len; ++ci) {
       const int32_t exp_id = static_cast<int32_t>(target_ids[cur_start + ci]);
       if (exp_id < 2 || exp_id >= 64) continue;
-      // Waqf safety: pausing on a word legitimately drops its final short vowel to sukun.
-      if (ci == cur_len - 1 && is_short_vowel_[exp_id] && paused_after) {
-        continue;
+      // Waqf safety: pausing on a word legitimately drops its final short vowel
+      // to sukun, as well as sila sughra on final هٗ / هٖ (e.g. لَهُ / بِهِ).
+      if (ci == cur_len - 1 && paused_after) {
+        if (is_short_vowel_[exp_id]) continue;
+        if (ci > 0 &&
+            static_cast<int32_t>(target_ids[cur_start + ci - 1]) == ha_id_ &&
+            (exp_id == long_u_id_ || exp_id == long_i_id_)) {
+          continue;
+        }
       }
       const auto [a20, b20] = spans[cur_start + ci];
       float llr = 0.0f;
@@ -489,7 +503,10 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
       const uint8_t cls = confusion_[exp_id][obs_id];
       if (cls == TILAWA_SLIP_NONE) continue;
       if (cls == TILAWA_SLIP_CONSONANT && !check_consonants) continue;
-      const float need = (cls == TILAWA_SLIP_SHORT_VOWEL) ? sv_need : oth_need;
+      const float need =
+          (cls == TILAWA_SLIP_SHORT_VOWEL)
+              ? sv_need
+              : (cls == TILAWA_SLIP_VOWEL_LENGTH ? vl_need : oth_need);
       if (llr < need) continue;
       if (best_cls == TILAWA_SLIP_NONE || llr > best_llr) {
         best_cls = cls;

@@ -1335,6 +1335,7 @@ class WordFollower {
     int nextConsErr = 0;
     int nextWordMatched = 0;
     int prevMinF = -1;
+    int prevMaxF = -1;
     int curMinF = -1;
     int curMaxF = -1;
     int nextMinF = -1;
@@ -1377,8 +1378,9 @@ class WordFollower {
             nextConsErr++;
           }
         } else if (rk >= prevWs && rk < prevWe) {
-          if (frame >= 0 && (prevMinF < 0 || frame < prevMinF)) {
-            prevMinF = frame;
+          if (frame >= 0) {
+            if (prevMinF < 0 || frame < prevMinF) prevMinF = frame;
+            if (frame > prevMaxF) prevMaxF = frame;
           }
         }
         bi--;
@@ -1480,8 +1482,12 @@ class WordFollower {
       int endF = curMaxF;
       bool usePrev = false;
       bool useNext = false;
+      // Only include prevWord if it is acoustically adjacent (< 400 ms gap),
+      // so a long silence before this word doesn't skew per-crop CMVN.
       if (prevWs < prevWe &&
           prevMinF >= 0 &&
+          prevMaxF >= 0 &&
+          (curMinF - prevMaxF) < 10 &&
           prevMinF <= startF &&
           (endF - prevMinF) <= maxSpan40) {
         startF = prevMinF;
