@@ -140,14 +140,10 @@ class _VoiceSearchPageState extends State<VoiceSearchPage>
 
     if (status == VoiceSearchStatus.listening) {
       final String label;
-      if (matches.isNotEmpty) {
-        final count = matches.length;
-        label =
-            'Listening… · $count ${count == 1 ? 'match' : 'matches'}';
-      } else if (phCount > 0) {
-        label = 'Listening… keep reciting';
+      if (phCount > 0) {
+        label = 'Listening… pause when finished to search';
       } else {
-        label = 'Listening… recite a phrase or ayah';
+        label = 'Listening… recite a word or phrase';
       }
       return Material(
         color: theme.colorScheme.primaryContainer.withAlpha(110),
@@ -255,13 +251,15 @@ class _VoiceSearchPageState extends State<VoiceSearchPage>
               ),
               const SizedBox(height: 16),
               Text(
-                phCount > 0 ? 'Keep reciting…' : 'Recite a phrase or ayah',
+                phCount > 0 ? 'Listening…' : 'Recite a word or phrase',
                 style: theme.textTheme.titleMedium,
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 8),
               Text(
-                'Matching ayahs will appear here as you recite.',
+                phCount > 0
+                    ? 'Pause briefly when finished to run the search.'
+                    : 'Search runs automatically when you pause, even for a single word.',
                 style: theme.textTheme.bodyMedium?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
@@ -273,7 +271,8 @@ class _VoiceSearchPageState extends State<VoiceSearchPage>
       );
     }
 
-    final noMatchesAfterSpeech = phCount >= VoiceSearcher.minQueryPhonemes;
+    final noMatchesAfterSpeech =
+        _controller.hasSearched || phCount >= VoiceSearcher.minQueryPhonemes;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -296,7 +295,7 @@ class _VoiceSearchPageState extends State<VoiceSearchPage>
             if (noMatchesAfterSpeech) ...[
               const SizedBox(height: 6),
               Text(
-                'Try reciting a slightly longer phrase.',
+                'Try speaking clearly or adding another word.',
                 style: theme.textTheme.bodyMedium?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),

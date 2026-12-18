@@ -53,7 +53,14 @@ class VoiceSearchMatch {
 class VoiceSearcher {
   final Reference ref;
   final Uint8List _isShortVowel;
+  final Uint8List _isVowel;
+  final Uint8List _isAlFollowing;
   final Float64List _subTable;
+  final int _hamzaId;
+  final int _haId;
+  final int _taId;
+  final int _nunId;
+  final int _ghunnahId;
 
   final List<int> _obs = [];
   List<VoiceSearchMatch> _matches = const [];
@@ -64,18 +71,63 @@ class VoiceSearcher {
   Int32List _prevStart = Int32List(256);
   Int32List _curStart = Int32List(256);
 
-  static const int minQueryPhonemes = 10;
+  // Lazily built index of all non-basmala words in [ref] for fast short-query
+  // (1-word / short-phrase) matching.
+  Int32List? _wordStarts;
+  Int32List? _wordEnds;
+  List<int>? _wordMasks;
+
+  static const int minQueryPhonemes = 2;
+  static const int _ngramMinPhonemes = 10;
   static const int maxQueryPhonemes = 64;
   static const int maxCandidates = 120;
   static const int maxResults = 50;
   static const double maxRelativeGap = 0.14;
 
   VoiceSearcher(Reference ref, List<String> tokens)
-    : this._withCosts(ref, PhonemeCosts(tokens));
+    : this._withCosts(ref, PhonemeCosts(tokens), tokens);
 
-  VoiceSearcher._withCosts(this.ref, PhonemeCosts costs)
-    : _isShortVowel = costs.isShortVowel,
-      _subTable = costs.subTable;
+  VoiceSearcher._withCosts(
+    this.ref,
+    PhonemeCosts costs,
+    List<String> tokens,
+  ) : _isShortVowel = costs.isShortVowel,
+      _isVowel = costs.isVowel,
+      _isAlFollowing = _buildAlFollowingTable(tokens),
+      _subTable = costs.subTable,
+      _hamzaId = tokens.indexOf('ء') + 1,
+      _haId = tokens.indexOf('ه') + 1,
+      _taId = tokens.indexOf('ت') + 1,
+      _nunId = tokens.indexOf('ن') + 1,
+      _ghunnahId = tokens.indexOf('ں') + 1;
+
+  // Letters that can follow hamzatul-wasl `ءa` in isolated definite nouns:
+  // `ل` (lunar الـ) and Arabic sun letters (ت ث د ذ ر ز س ش ص ض ط ظ ل ن).
+  static Uint8List _buildAlFollowingTable(List<String> tokens) {
+    final table = Uint8List(Reference.tokenBase);
+    for (final ch in const [
+      'ل',
+      'ت',
+      'ث',
+      'د',
+      'ذ',
+      'ر',
+      'ز',
+      'س',
+      'ش',
+      'ص',
+      'ض',
+      'ط',
+      'ظ',
+      'ن',
+    ]) {
+      final idx = tokens.indexOf(ch);
+      if (idx >= 0 && idx + 1 < Reference.tokenBase) {
+        table[idx + 1] = 1;
+      }
+    }
+    return table;
+  }
 
   int get phonemeCount => _obs.length;
   List<VoiceSearchMatch> get matches => _matches;
@@ -85,14 +137,18 @@ class VoiceSearcher {
     _matches = const [];
   }
 
-  /// Appends decoded phoneme token IDs (without word boundaries or `foreign`)
-  /// and refreshes [matches].
-  List<VoiceSearchMatch> push(List<int> phonemes) {
-    if (phonemes.isEmpty) return _matches;
+  /// Buffers decoded phoneme token IDs without running a search yet.
+  /// Call [commit] when speech ends (silence) to search the complete utterance.
+  void addPhonemes(List<int> phonemes) {
+    if (phonemes.isEmpty) return;
     _obs.addAll(phonemes);
     if (_obs.length > maxQueryPhonemes * 2) {
       _obs.removeRange(0, _obs.length - maxQueryPhonemes);
     }
+  }
+
+  /// Runs a ranked search over all currently buffered phonemes and updates [matches].
+  List<VoiceSearchMatch> commit() {
     if (_obs.length < minQueryPhonemes) {
       _matches = const [];
       return _matches;
@@ -103,6 +159,14 @@ class VoiceSearcher {
     return _matches;
   }
 
+  /// Appends decoded phoneme token IDs (without word boundaries or `foreign`)
+  /// and refreshes [matches].
+  List<VoiceSearchMatch> push(List<int> phonemes) {
+    if (phonemes.isEmpty) return _matches;
+    addPhonemes(phonemes);
+    return commit();
+  }
+
   /// Runs a standalone ranked search for `obs[start .. start + length)` across
   /// the whole Quran.
   List<VoiceSearchMatch> search(List<int> obs, [int start = 0, int? length]) {
@@ -110,6 +174,13 @@ class VoiceSearcher {
     final hStart = start + ((length ?? (obs.length - start)) - hLen);
     if (hLen < minQueryPhonemes || hStart < 0 || hStart + hLen > obs.length) {
       return const [];
+    }
+
+    // Short queries (single words or very short phrases, < 10 phonemes) bypass
+    // the 5-gram index and use whole-word / 2-word boundary-aligned search with
+    // isolated-word waqf handling.
+    if (hLen < _ngramMinPhonemes) {
+      return _searchShortWords(obs, hStart, hLen);
     }
 
     // 1. 5-gram diagonal bucket voting (skipping inserted surah-header basmalas
@@ -146,7 +217,14 @@ class VoiceSearcher {
         skipBasmala: true,
       );
     }
-    if (buckets.isEmpty) return const [];
+    if (buckets.isEmpty) {
+      // Fallback for a single long word (10–16 phonemes) with a couple CTC slips
+      // that broke every 5-gram.
+      if (hLen <= 16) {
+        return _searchShortWords(obs, hStart, hLen);
+      }
+      return const [];
+    }
 
     final maxCost =
         hLen < 16
@@ -212,6 +290,300 @@ class VoiceSearcher {
       return results.sublist(0, maxResults);
     }
     return results;
+  }
+
+  void _ensureWordIndex() {
+    if (_wordStarts != null) return;
+    final refLen = ref.length;
+    final ph = ref.ph;
+    final ayahOf = ref.ayahOf;
+    final wordOf = ref.wordOf;
+    final isBasmala = ref.isBasmala;
+
+    final starts = <int>[];
+    final ends = <int>[];
+    final masks = <int>[];
+    int i = 0;
+    while (i < refLen) {
+      if (isBasmala[i] == 1) {
+        i++;
+        continue;
+      }
+      final a = ayahOf[i];
+      final w = wordOf[i];
+      final ws = i;
+      int mask = 0;
+      while (i < refLen &&
+          isBasmala[i] == 0 &&
+          ayahOf[i] == a &&
+          wordOf[i] == w) {
+        mask |= 1 << ph[i];
+        i++;
+      }
+      starts.add(ws);
+      ends.add(i);
+      masks.add(mask);
+    }
+    _wordStarts = Int32List.fromList(starts);
+    _wordEnds = Int32List.fromList(ends);
+    _wordMasks = masks;
+  }
+
+  static int _popCount(int x) {
+    int c = 0;
+    int v = x;
+    while (v != 0) {
+      v &= v - 1;
+      c++;
+    }
+    return c;
+  }
+
+  /// Boundary-aligned 1-word / 2-word search for short spoken queries
+  /// (including a single small word of 2+ phonemes), with isolated-word waqf
+  /// and leading hamzatul-wasl handling.
+  List<VoiceSearchMatch> _searchShortWords(List<int> obs, int hStart, int hLen) {
+    _ensureWordIndex();
+    final starts = _wordStarts!;
+    final ends = _wordEnds!;
+    final masks = _wordMasks!;
+    final nWords = starts.length;
+    if (nWords == 0) return const [];
+
+    final maxCost =
+        hLen <= 3
+            ? 0.20
+            : hLen <= 5
+            ? 0.25
+            : 0.28;
+    final maxRawCost = maxCost * hLen;
+    final maxMissingCons = maxRawCost.floor();
+
+    // Build a lossless core-consonant bitmask for the query, excluding tokens
+    // that can legitimately vanish/alternate at isolated-word edges:
+    // leading ء (hamzatul wasl), trailing ن/ں (tanween), trailing ه/ت (ة waqf).
+    int qCoreConsMask = 0;
+    for (int i = 0; i < hLen; i++) {
+      final tok = obs[hStart + i];
+      if (_isVowel[tok] != 0) continue;
+      if (i == 0 && tok == _hamzaId) continue;
+      if (i >= hLen - 1 && (tok == _nunId || tok == _ghunnahId)) continue;
+      if (i >= hLen - 2 && (tok == _haId || tok == _taId)) continue;
+      qCoreConsMask |= 1 << tok;
+    }
+
+    final minSpan = math.max(1, hLen - 3);
+    final maxSpan = hLen + 4;
+    final bestByAyah = <int, VoiceSearchMatch>{};
+    double globalBestCost = double.infinity;
+
+    void evaluateSpan(int s, int e) {
+      final rawCost = _wordEditDistance(obs, hStart, hLen, s, e, maxRawCost);
+      if (rawCost > maxRawCost + 1e-9) return;
+      final normCost = rawCost / hLen;
+      if (normCost > maxCost + 1e-9) return;
+      final match = _buildMatch(s, e, normCost);
+      if (match == null) return;
+      if (normCost < globalBestCost) {
+        globalBestCost = normCost;
+      }
+      final existing = bestByAyah[match.ayahIdx];
+      if (existing == null || normCost < existing.cost) {
+        bestByAyah[match.ayahIdx] = match;
+      }
+    }
+
+    for (int w = 0; w < nWords; w++) {
+      final s = starts[w];
+      final e = ends[w];
+      final len1 = e - s;
+      final m1 = masks[w];
+
+      // 1-word span
+      if (len1 >= minSpan && len1 <= maxSpan) {
+        final missing = qCoreConsMask & ~m1;
+        if (missing == 0 || _popCount(missing) <= maxMissingCons) {
+          evaluateSpan(s, e);
+        }
+      }
+
+      // 2-word span (for short 2-word phrases like "قُلْ هُوَ" or "مِنْ قَبْلِ")
+      if (hLen >= 5 && len1 < hLen - 1 && w + 1 < nWords) {
+        final e2 = ends[w + 1];
+        // Only combine adjacent words in the same ayah (skip surah basmalas).
+        if (starts[w + 1] == e) {
+          final len2 = e2 - s;
+          if (len2 >= minSpan && len2 <= maxSpan) {
+            final missing2 = qCoreConsMask & ~(m1 | masks[w + 1]);
+            if (missing2 == 0 || _popCount(missing2) <= maxMissingCons) {
+              evaluateSpan(s, e2);
+            }
+          }
+        }
+      }
+    }
+
+    if (bestByAyah.isEmpty) return const [];
+
+    final relGap = hLen <= 4 ? 0.08 : maxRelativeGap;
+    final cutoff = math.min(maxCost, globalBestCost + relGap);
+    final results =
+        bestByAyah.values.where((m) => m.cost <= cutoff + 1e-9).toList();
+    results.sort((a, b) {
+      final qa = (a.cost * 200).round();
+      final qb = (b.cost * 200).round();
+      if (qa != qb) return qa.compareTo(qb);
+      return a.ayahIdx.compareTo(b.ayahIdx);
+    });
+    if (results.length > maxResults) {
+      return results.sublist(0, maxResults);
+    }
+    return results;
+  }
+
+  /// Global edit distance between spoken query `obs[hStart..hStart+hLen)` and
+  /// reference word(s) `ref.ph[refStart..refEnd)` with isolated-word edge
+  /// accommodations:
+  /// - optional leading hamzatul-wasl (`ء` + short vowel) when speaking a
+  ///   mid-ayah `الـ` word in isolation (e.g. `ءaلخaلق` matching `لخaلقa`),
+  /// - optional trailing waqf harakah / tanween deletion or insertion,
+  /// - ta marbuta waqf (`ت + vowel (+ ن/ں)` ↔ `ه`).
+  double _wordEditDistance(
+    List<int> obs,
+    int hStart,
+    int hLen,
+    int refStart,
+    int refEnd,
+    double maxRawCost,
+  ) {
+    final refPh = ref.ph;
+    final isShort = _isShortVowel;
+    final subTable = _subTable;
+    const base = Reference.tokenBase;
+
+    // Normalize optional leading hamzatul-wasl (`ء` + short vowel) when one
+    // side has it and the other does not (e.g. user says `ءaلخaلق` for mid-ayah
+    // `لخaلقa`, or `ءaسAعaه` for `سAعaتu`).
+    int qLo = hStart;
+    int qHi = hStart + hLen;
+    int rLo = refStart;
+    int rHi = refEnd;
+    double edgePenalty = 0.0;
+
+    bool hasWaslPrefix(List<int> seq, int lo, int hi) {
+      if (hi - lo < 5) return false;
+      if (seq[lo] != _hamzaId || isShort[seq[lo + 1]] == 0) return false;
+      final c = seq[lo + 2];
+      if (_isAlFollowing[c] != 0) return true;
+      // Imperative / derived-verb hamzatul-wasl before a consonant cluster (CC).
+      return _isVowel[c] == 0 && _isVowel[seq[lo + 3]] == 0;
+    }
+
+    final qHasHamzaPrefix = hasWaslPrefix(obs, qLo, qHi);
+    final rHasHamzaPrefix = hasWaslPrefix(refPh, rLo, rHi);
+    if (qHasHamzaPrefix && !rHasHamzaPrefix) {
+      qLo += 2;
+      edgePenalty += 0.12;
+    } else if (rHasHamzaPrefix && !qHasHamzaPrefix) {
+      rLo += 2;
+      edgePenalty += 0.12;
+    }
+
+    // Strip optional trailing tanween nasal (`ن`/`ں`) and final short vowel on
+    // the reference word when the user paused (waqf) without pronouncing it, or
+    // vice versa, and handle ta marbuta waqf (`ت` ↔ `ه`).
+    int rEffHi = rHi;
+    int qEffHi = qHi;
+    if (rEffHi - rLo >= 3 &&
+        (refPh[rEffHi - 1] == _nunId || refPh[rEffHi - 1] == _ghunnahId) &&
+        isShort[refPh[rEffHi - 2]] != 0 &&
+        obs[qEffHi - 1] != refPh[rEffHi - 1]) {
+      rEffHi -= 2;
+      edgePenalty += 0.08;
+    } else if (rEffHi - rLo >= 2 &&
+        isShort[refPh[rEffHi - 1]] != 0 &&
+        obs[qEffHi - 1] != refPh[rEffHi - 1]) {
+      rEffHi -= 1;
+      edgePenalty += 0.05;
+    } else if (qEffHi - qLo >= 2 &&
+        isShort[obs[qEffHi - 1]] != 0 &&
+        refPh[rEffHi - 1] != obs[qEffHi - 1]) {
+      qEffHi -= 1;
+      edgePenalty += 0.05;
+    }
+
+    // Ta marbuta waqf: spoken `...ه` matching reference `...ت` (after stripping
+    // trailing short vowel / tanween above), or spoken `...ت` matching waqf `...ه`.
+    if (qEffHi - qLo >= 2 && rEffHi - rLo >= 2) {
+      final qLast = obs[qEffHi - 1];
+      final rLast = refPh[rEffHi - 1];
+      if ((qLast == _haId && rLast == _taId) ||
+          (qLast == _taId && rLast == _haId)) {
+        qEffHi -= 1;
+        rEffHi -= 1;
+        edgePenalty += 0.08;
+      }
+    }
+
+    final n = qEffHi - qLo;
+    final m = rEffHi - rLo;
+    if (n <= 0 || m <= 0) return double.infinity;
+
+    // Quick length lower bound before running DP.
+    if (edgePenalty > maxRawCost + 1e-9) return double.infinity;
+
+    final needed = m + 1;
+    if (_prevRow.length < needed) {
+      int cap = _prevRow.length;
+      while (cap < needed) {
+        cap <<= 1;
+      }
+      _prevRow = Float64List(cap);
+      _curRow = Float64List(cap);
+    }
+
+    var prev = _prevRow;
+    var cur = _curRow;
+    prev[0] = 0.0;
+    for (int j = 1; j <= m; j++) {
+      final r = refPh[rLo + j - 1];
+      prev[j] = prev[j - 1] + (isShort[r] != 0 ? 0.5 : 1.0);
+    }
+
+    for (int i = 1; i <= n; i++) {
+      final subRow = obs[qLo + i - 1] * base;
+      cur[0] = prev[0] + (isShort[obs[qLo + i - 1]] != 0 ? 0.5 : 1.0);
+      double rowMin = cur[0];
+      double prevLeft = cur[0];
+      double prevDiag = prev[0];
+      for (int j = 1; j <= m; j++) {
+        final r = refPh[rLo + j - 1];
+        final del = isShort[r] != 0 ? 0.5 : 1.0;
+        final ins = isShort[obs[qLo + i - 1]] != 0 ? 0.5 : 1.0;
+        final diagCost = prevDiag + subTable[subRow + r];
+        final upVal = prev[j];
+        final upCost = upVal + ins;
+        final leftCost = prevLeft + del;
+        double best = diagCost < upCost ? diagCost : upCost;
+        if (leftCost < best) best = leftCost;
+        cur[j] = best;
+        if (best < rowMin) rowMin = best;
+        prevLeft = best;
+        prevDiag = upVal;
+      }
+      final t = prev;
+      prev = cur;
+      cur = t;
+      if (edgePenalty + rowMin > maxRawCost + 1e-9) {
+        _prevRow = prev;
+        _curRow = cur;
+        return double.infinity;
+      }
+    }
+
+    _prevRow = prev;
+    _curRow = cur;
+    return edgePenalty + prev[m];
   }
 
   /// Semi-global alignment of `obs[hStart .. hStart + hLen)` against a
@@ -457,13 +829,18 @@ class VoiceSearchController extends ChangeNotifier {
   ModelManifest? _manifest;
   VoiceSearcher? _searcher;
   final TilawaMicSession _mic = TilawaMicSession();
-  Timer? _idleStopTimer;
+  Timer? _silenceTimer;
+  bool _hasSearched = false;
   int _sessionGen = 0;
   bool _disposed = false;
 
-  /// Auto-stop listening after this duration of silence once at least one
-  /// match has been found, so the mic isn't left running while browsing results.
-  static const Duration idleAutoStopDuration = Duration(seconds: 8);
+  /// Whether a completed silence-triggered (or manual-stop) search has run for
+  /// the current utterance.
+  bool get hasSearched => _hasSearched;
+
+  /// Silence duration after the last decoded phoneme before finalizing the
+  /// spoken utterance as the search query and stopping the microphone.
+  static const Duration silenceSubmitDuration = Duration(milliseconds: 1200);
 
   /// Starts a fresh voice search session (clearing any previous results).
   Future<void> startListening() async {
@@ -472,8 +849,9 @@ class VoiceSearchController extends ChangeNotifier {
     _error = null;
     _matches = const [];
     _phonemeCount = 0;
-    _idleStopTimer?.cancel();
-    _idleStopTimer = null;
+    _hasSearched = false;
+    _silenceTimer?.cancel();
+    _silenceTimer = null;
 
     // Stop any active recitation-following session so mic & engine are free.
     if (Recitation.instance.active ||
@@ -529,13 +907,21 @@ class VoiceSearchController extends ChangeNotifier {
     }
   }
 
-  /// Stops listening while preserving the current [matches] on screen.
+  /// Stops listening, finalizing any buffered spoken query if it hasn't been
+  /// searched yet, and preserving [matches] on screen.
   Future<void> stopListening() async {
     _sessionGen++;
-    _idleStopTimer?.cancel();
-    _idleStopTimer = null;
+    _silenceTimer?.cancel();
+    _silenceTimer = null;
     await _mic.stop();
     _engine?.stop();
+    final searcher = _searcher;
+    if (searcher != null &&
+        !_hasSearched &&
+        searcher.phonemeCount >= VoiceSearcher.minQueryPhonemes) {
+      _matches = searcher.commit();
+      _hasSearched = true;
+    }
     if (!_disposed && _status != VoiceSearchStatus.idle) {
       _setStatus(VoiceSearchStatus.idle);
     } else if (!_disposed) {
@@ -546,12 +932,13 @@ class VoiceSearchController extends ChangeNotifier {
   /// Clears the spoken query and current results. If currently listening,
   /// resets the engine cache so the next spoken phrase starts cleanly.
   void clear() {
-    _idleStopTimer?.cancel();
-    _idleStopTimer = null;
+    _silenceTimer?.cancel();
+    _silenceTimer = null;
     _searcher?.clear();
     _engine?.reset();
     _matches = const [];
     _phonemeCount = 0;
+    _hasSearched = false;
     _error = null;
     if (!_disposed) notifyListeners();
   }
@@ -584,18 +971,34 @@ class VoiceSearchController extends ChangeNotifier {
   void _applyPhonemes(List<int> ids) {
     final searcher = _searcher;
     if (_disposed || searcher == null || ids.isEmpty) return;
-    _matches = searcher.push(ids);
+    searcher.addPhonemes(ids);
     _phonemeCount = searcher.phonemeCount;
+    _hasSearched = false;
 
-    if (isListening && _matches.isNotEmpty) {
-      _idleStopTimer?.cancel();
-      _idleStopTimer = Timer(idleAutoStopDuration, () {
-        if (!_disposed && isListening) {
-          stopListening();
-        }
+    if (isListening) {
+      _silenceTimer?.cancel();
+      final gen = _sessionGen;
+      _silenceTimer = Timer(silenceSubmitDuration, () {
+        if (_disposed || !isListening || gen != _sessionGen) return;
+        _finalizeOnSilence();
       });
     }
     notifyListeners();
+  }
+
+  void _finalizeOnSilence() {
+    final searcher = _searcher;
+    if (_disposed || searcher == null) return;
+    if (searcher.phonemeCount < VoiceSearcher.minQueryPhonemes) {
+      // Discard stray 1-phoneme noise and keep listening.
+      searcher.clear();
+      _phonemeCount = 0;
+      notifyListeners();
+      return;
+    }
+    _matches = searcher.commit();
+    _hasSearched = true;
+    unawaited(stopListening());
   }
 
   @visibleForTesting
@@ -606,6 +1009,7 @@ class VoiceSearchController extends ChangeNotifier {
     _searcher = searcher;
     _matches = searcher.matches;
     _phonemeCount = searcher.phonemeCount;
+    _hasSearched = searcher.matches.isNotEmpty;
     _error = null;
     _status = status;
     notifyListeners();
@@ -614,6 +1018,13 @@ class VoiceSearchController extends ChangeNotifier {
   @visibleForTesting
   void debugPushPhonemes(List<int> ids) {
     _applyPhonemes(ids);
+  }
+
+  @visibleForTesting
+  void debugTriggerSilence() {
+    _silenceTimer?.cancel();
+    _silenceTimer = null;
+    _finalizeOnSilence();
   }
 
   @visibleForTesting
@@ -627,8 +1038,8 @@ class VoiceSearchController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _sessionGen++;
-    _idleStopTimer?.cancel();
-    _idleStopTimer = null;
+    _silenceTimer?.cancel();
+    _silenceTimer = null;
     unawaited(_mic.stop());
     _engine?.stop();
     super.dispose();

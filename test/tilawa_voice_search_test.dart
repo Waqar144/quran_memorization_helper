@@ -134,12 +134,58 @@ void main() {
       }
     });
 
+    test('matches single small words including isolated waqf forms', () {
+      final idOf = {for (int i = 0; i < tokens.length; i++) tokens[i]: i + 1};
+      List<int> phOf(String s) => [
+        for (final ch in s.runes.map(String.fromCharCode)) idOf[ch]!,
+      ];
+      final searcher = VoiceSearcher(ref, tokens);
+
+      // Tiny 3-phoneme word: قُلْ (`قuل`)
+      final qulResults = searcher.search(phOf('قuل'));
+      expect(qulResults, isNotEmpty);
+      expect(qulResults.first.cost, lessThan(0.05));
+      expect(qulResults.first.matchedWords.length, 1);
+
+      // 4-phoneme single word: مُوسَىٰ (`مUسA`)
+      final musaResults = searcher.search(phOf('مUسA'));
+      expect(musaResults, isNotEmpty);
+      expect(musaResults.first.cost, lessThan(0.05));
+
+      // Isolated waqf definite noun with leading hamzatul-wasl:
+      // spoken `ءaلخaلق` matching mid-ayah `لخaلقa` (e.g. 30:11 / 30:27).
+      final khalqResults = searcher.search(phOf('ءaلخaلق'));
+      expect(khalqResults, isNotEmpty);
+      expect(
+        khalqResults.any((m) => m.ayahIdx == toAbsoluteAyahOffset(29, 10)),
+        isTrue,
+        reason: 'Isolated waqf ءaلخaلق should match 30:11 (الْخَلْقَ)',
+      );
+
+      // Isolated ta-marbuta waqf: spoken `ءaسAعaه` matching `سAعaتu` (e.g. 30:55).
+      final saahResults = searcher.search(phOf('ءaسAعaه'));
+      expect(saahResults, isNotEmpty);
+      expect(
+        saahResults.any((m) => m.ayahIdx == toAbsoluteAyahOffset(29, 54)),
+        isTrue,
+        reason: 'Isolated waqf ءaسAعaه should match 30:55 (السَّاعَةُ)',
+      );
+
+      // Short 2-word phrase (6 phonemes): قُلْ هُوَ (`قuلهuوa`) -> 112:1.
+      final qulHuwa = searcher.search(phOf('قuلهuوa'));
+      expect(qulHuwa, isNotEmpty);
+      expect(
+        qulHuwa.any((m) => m.ayahIdx == toAbsoluteAyahOffset(111, 0)),
+        isTrue,
+      );
+    });
+
     test('rejects too-short queries and unrelated random phoneme noise', () {
       final searcher = VoiceSearcher(ref, tokens);
       final ikhlas1 = toAbsoluteAyahOffset(111, 0);
 
-      // Too short (< minQueryPhonemes).
-      expect(searcher.search(ayahPhonemes(ikhlas1).sublist(0, 6)), isEmpty);
+      // Too short (< minQueryPhonemes, i.e. 1 phoneme).
+      expect(searcher.search(ayahPhonemes(ikhlas1).sublist(0, 1)), isEmpty);
 
       // Random noise sequence.
       final noise = [
@@ -220,7 +266,7 @@ void main() {
     });
 
     testWidgets(
-      'VoiceSearchPage streams live results, clears, previews, and jumps to page',
+      'VoiceSearchPage waits for silence to submit query (including single short word), clears, previews, and jumps to page',
       (tester) async {
         final model = ParaAyatModel();
         final controller = VoiceSearchController();
@@ -269,12 +315,23 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Voice Search'), findsOneWidget);
-        expect(find.text('Recite a phrase or ayah'), findsOneWidget);
+        expect(find.text('Recite a word or phrase'), findsOneWidget);
 
-        // Push phonemes of Surah Al-Ikhlas 112:1 -> ranked card appears.
+        // Push phonemes of Surah Al-Ikhlas 112:1 -> buffered while speaking
+        // (no premature results until silence).
         controller.debugPushPhonemes(ayahPhonemes(ikhlas1));
         await tester.pump();
+        expect(find.textContaining('Al-Ikhlas:1'), findsNothing);
+        expect(
+          find.text('Listening… pause when finished to search'),
+          findsOneWidget,
+        );
 
+        // Once silence elapses, search commits and stops listening.
+        await tester.pump(VoiceSearchController.silenceSubmitDuration);
+        await tester.pump();
+
+        expect(controller.isListening, isFalse);
         expect(find.textContaining('Al-Ikhlas:1'), findsOneWidget);
         expect(find.text('100%'), findsOneWidget);
         expect(find.byIcon(Icons.shortcut), findsOneWidget);
@@ -297,9 +354,27 @@ void main() {
         await tester.pump();
         expect(find.textContaining('Al-Ikhlas:1'), findsNothing);
 
-        // Push again and tap shortcut button -> pops with exact Mushaf page.
+        // Re-attach listening state and speak ONE small 3-phoneme word (`قُلْ`),
+        // then pause -> silence submits and finds matches.
+        final idOf = {for (int i = 0; i < tokens.length; i++) tokens[i]: i + 1};
+        controller.debugAttachSearcher(VoiceSearcher(ref, tokens));
+        controller.debugPushPhonemes([idOf['ق']!, idOf['u']!, idOf['ل']!]);
+        await tester.pump();
+        expect(controller.matches, isEmpty);
+        await tester.pump(VoiceSearchController.silenceSubmitDuration);
+        await tester.pump();
+        expect(controller.matches, isNotEmpty);
+        expect(controller.isListening, isFalse);
+
+        // Re-attach, push Al-Ikhlas 112:1, tap Stop manually -> commits immediately,
+        // then tap shortcut button -> pops with exact Mushaf page.
+        controller.debugAttachSearcher(VoiceSearcher(ref, tokens));
         controller.debugPushPhonemes(ayahPhonemes(ikhlas1));
         await tester.pump();
+        await tester.tap(find.text('Stop'));
+        await tester.pump();
+        expect(find.textContaining('Al-Ikhlas:1'), findsOneWidget);
+
         await tester.tap(find.byIcon(Icons.shortcut));
         await tester.pumpAndSettle();
 
