@@ -1020,6 +1020,41 @@ void main() {
     expect(follower.current, WordPos(hud31, 3));
   });
 
+  test('WordFollower tolerates ayah-boundary wasl tanween on w0 without false-flagging', () {
+    final ref = Reference.buildFromText(phonemesText, tokens, surahStarts);
+    final idOf = {for (int i = 0; i < tokens.length; i++) tokens[i]: i + 1};
+    List<int> phOf(String s) => [
+      for (final ch in s.runes.map(String.fromCharCode)) idOf[ch]!,
+    ];
+
+    // Regression from Luqman 31:7 -> 31:8: phonemes-v3.txt ends 31:7 in waqf
+    // (`ءaلIم`), so reciting wasl (`بِعَذَابٍ أَلِيمٍ إِنَّ الَّذِينَ`) emits
+    // `iن` right before 31:8:0 (`ءiنa`). Even if CTC drops `ن` of `إِنَّ`
+    // (`ءia`), the wasl `iن` must not be shifted into or blamed on `إِنَّ`.
+    final luqman7 = toAbsoluteAyahOffset(30, 6); // 31:7 == 3475
+    final luqman8 = luqman7 + 1; // 31:8 == 3476
+    final stream = phOf(
+      'لAمuستaكبiرaںكaءaلaميaسمaعهAكaءaنaفIءuذuنaيهiوaقرaںفaبaشiرهuبiعaذAبiنءaلIمiنءiaلaذIنaءAمaنU',
+    );
+    final f = WordFollower(
+      ref,
+      tokens,
+      hintAyah: luqman7,
+      hintEndAyah: luqman8 + 2,
+      enableMistakeDetection: true,
+    );
+    for (int i = 0; i < stream.length; i += 4) {
+      f.push(stream.sublist(i, (i + 4).clamp(0, stream.length)));
+    }
+    f.flushPendingVerification();
+    expect(f.locked, isTrue);
+    expect(
+      f.mistakes,
+      isNot(contains(WordFollower.wordKey(luqman8, 0))),
+      reason: 'Wasl tanween iن from 31:7 must not false-flag 31:8:0 (إِنَّ)',
+    );
+  });
+
   test('pageForWord keeps split-ayah words on their actual page across all Mushafs', () {
     final prevMushaf = Settings.instance.mushaf;
     addTearDown(() {

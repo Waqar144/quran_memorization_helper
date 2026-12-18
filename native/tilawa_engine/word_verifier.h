@@ -72,7 +72,14 @@ class WordVerifier {
   int vocab_ = 38;
   uint8_t confusion_[64][64] = {};
   bool is_short_vowel_[64] = {};
+  bool is_vowel_[64] = {};
   int ha_id_ = -1;
+  int ya_id_ = -1;
+  int waw_id_ = -1;
+  int ghunnah_id_ = -1;
+  int short_a_id_ = -1;
+  int short_i_id_ = -1;
+  int short_u_id_ = -1;
   int long_i_id_ = -1;
   int long_u_id_ = -1;
 

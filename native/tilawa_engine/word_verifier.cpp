@@ -201,7 +201,14 @@ void WordVerifier::Cleanup() {
 void WordVerifier::BuildConfusionTable(const std::string& tokens_utf8) {
   std::memset(confusion_, 0, sizeof(confusion_));
   std::memset(is_short_vowel_, 0, sizeof(is_short_vowel_));
+  std::memset(is_vowel_, 0, sizeof(is_vowel_));
   ha_id_ = -1;
+  ya_id_ = -1;
+  waw_id_ = -1;
+  ghunnah_id_ = -1;
+  short_a_id_ = -1;
+  short_i_id_ = -1;
+  short_u_id_ = -1;
   long_i_id_ = -1;
   long_u_id_ = -1;
 
@@ -216,9 +223,22 @@ void WordVerifier::BuildConfusionTable(const std::string& tokens_utf8) {
 
   for (const char* sv : {"a", "i", "u"}) {
     auto it = ch_to_id.find(sv);
-    if (it != ch_to_id.end()) is_short_vowel_[it->second] = true;
+    if (it != ch_to_id.end()) {
+      is_short_vowel_[it->second] = true;
+      is_vowel_[it->second] = true;
+    }
+  }
+  for (const char* lv : {"A", "I", "U"}) {
+    auto it = ch_to_id.find(lv);
+    if (it != ch_to_id.end()) is_vowel_[it->second] = true;
   }
   if (auto it = ch_to_id.find("ه"); it != ch_to_id.end()) ha_id_ = it->second;
+  if (auto it = ch_to_id.find("ي"); it != ch_to_id.end()) ya_id_ = it->second;
+  if (auto it = ch_to_id.find("و"); it != ch_to_id.end()) waw_id_ = it->second;
+  if (auto it = ch_to_id.find("ں"); it != ch_to_id.end()) ghunnah_id_ = it->second;
+  if (auto it = ch_to_id.find("a"); it != ch_to_id.end()) short_a_id_ = it->second;
+  if (auto it = ch_to_id.find("i"); it != ch_to_id.end()) short_i_id_ = it->second;
+  if (auto it = ch_to_id.find("u"); it != ch_to_id.end()) short_u_id_ = it->second;
   if (auto it = ch_to_id.find("I"); it != ch_to_id.end()) long_i_id_ = it->second;
   if (auto it = ch_to_id.find("U"); it != ch_to_id.end()) long_u_id_ = it->second;
 
@@ -503,10 +523,74 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
       const uint8_t cls = confusion_[exp_id][obs_id];
       if (cls == TILAWA_SLIP_NONE) continue;
       if (cls == TILAWA_SLIP_CONSONANT && !check_consonants) continue;
-      const float need =
+
+      float need =
           (cls == TILAWA_SLIP_SHORT_VOWEL)
               ? sv_need
               : (cls == TILAWA_SLIP_VOWEL_LENGTH ? vl_need : oth_need);
+
+      if (cls == TILAWA_SLIP_SHORT_VOWEL) {
+        // 1. Diphthong monophthongization guard: in phonemes-v3.txt, `iيC` and
+        //    `uوC` never exist (ـِيْ / ـُوْ are always `I` / `U`). Fast Hadr
+        //    diphthongs `aيC` (e.g. عَلَيْهَا) and `aوC` (e.g. يَوْمَ) frequently
+        //    collapse onto `i` / `u` in the local verifier.
+        if (exp_id == short_a_id_ && cur_start + ci + 1 < total_len) {
+          const int32_t next_id =
+              static_cast<int32_t>(target_ids[cur_start + ci + 1]);
+          const bool next_is_prevocalic =
+              (cur_start + ci + 2 < total_len) &&
+              target_ids[cur_start + ci + 2] < 64 &&
+              is_vowel_[target_ids[cur_start + ci + 2]];
+          if (!next_is_prevocalic) {
+            if (next_id == ya_id_ && obs_id == short_i_id_) continue;
+            if (next_id == waw_id_ && obs_id == short_u_id_) continue;
+          }
+        }
+
+        // 2. Word-initial glide coarticulation (`يَـ` -> `i`, `وَـ` -> `u`):
+        //    the local CNN frequently swallows an unstressed word-initial glide
+        //    into its homorganic vowel (`i`/`u`); require a tighter margin.
+        if (ci == 1) {
+          const int32_t prev_id = static_cast<int32_t>(target_ids[cur_start]);
+          if (exp_id == short_a_id_ &&
+              ((prev_id == ya_id_ && obs_id == short_i_id_) ||
+               (prev_id == waw_id_ && obs_id == short_u_id_))) {
+            need += 0.8f;
+          }
+        }
+
+        // 3. Pre-ghunnah nasal rounding (`aں` -> `u`, e.g. tanween fath with
+        //    ikhfa before labiodental/labial ف/ب/م): nasalization and
+        //    anticipatory lip-rounding pull `a` toward `u` (not `i`); require
+        //    a tighter margin for `a -> u` immediately before `ں`.
+        if (exp_id == short_a_id_ && obs_id == short_u_id_ &&
+            cur_start + ci + 1 < total_len &&
+            static_cast<int32_t>(target_ids[cur_start + ci + 1]) == ghunnah_id_) {
+          need += 1.2f;
+        }
+
+        // 4. Misrecognized carrier consonant guard: if the local verifier
+        //    strongly prefers an unrelated (non-confusion) consonant right
+        //    before this short vowel (e.g. emphatic `ط` misheard as `ق` in
+        //    شَاطِئِ), the forced-aligned vowel posterior is unreliable.
+        if (ci > 0) {
+          const int32_t prev_id =
+              static_cast<int32_t>(target_ids[cur_start + ci - 1]);
+          if (prev_id >= 2 && prev_id < 64 && !is_vowel_[prev_id]) {
+            const auto [pa20, pb20] = spans[cur_start + ci - 1];
+            float prev_llr = 0.0f;
+            int32_t prev_obs = -1;
+            WordCtcPhoneLlr(log_probs, t20, pa20, pb20, prev_id, vocab_,
+                            &prev_llr, &prev_obs);
+            if (prev_obs >= 2 && prev_obs < 64 &&
+                confusion_[prev_id][prev_obs] == TILAWA_SLIP_NONE &&
+                prev_llr >= 5.0f) {
+              continue;
+            }
+          }
+        }
+      }
+
       if (llr < need) continue;
       if (best_cls == TILAWA_SLIP_NONE || llr > best_llr) {
         best_cls = cls;

@@ -342,6 +342,9 @@ class Reference {
 class PhonemeCosts {
   final Uint8List isShortVowel = Uint8List(_base);
   final Uint8List isVowel = Uint8List(_base);
+  // Tokens that legitimately appear as waqf->wasl endings after an ayah boundary
+  // (omitted in phonemes-v3.txt): 1 = short vowel (a/i/u), 2 = tanween nasal (ن/ں).
+  final Uint8List isAyahWasl = Uint8List(_base);
   final Float64List subTable = Float64List(_base * _base);
 
   PhonemeCosts(List<String> tokens) {
@@ -350,6 +353,13 @@ class PhonemeCosts {
       if (idx >= 0 && idx + 1 < _base) {
         isShortVowel[idx + 1] = 1;
         isVowel[idx + 1] = 1;
+        isAyahWasl[idx + 1] = 1;
+      }
+    }
+    for (final n in const ['ن', 'ں']) {
+      final idx = tokens.indexOf(n);
+      if (idx >= 0 && idx + 1 < _base) {
+        isAyahWasl[idx + 1] = 2;
       }
     }
     for (final v in const ['A', 'I', 'U']) {
@@ -523,6 +533,7 @@ class WordFollower {
   // Flat typed lookup tables (zero Set/Map hash lookups in _align inner loop).
   final Uint8List _isShortVowel;
   final Uint8List _isVowel;
+  final Uint8List _isAyahWasl;
   final Float64List _subTable;
 
   // Reusable DP rows (grown only when window width exceeds capacity; zero per-step allocs).
@@ -560,6 +571,7 @@ class WordFollower {
                .clamp(hintAyah, ref.ayahStart.length - 2),
        _isShortVowel = costs.isShortVowel,
        _isVowel = costs.isVowel,
+       _isAyahWasl = costs.isAyahWasl,
        _subTable = costs.subTable;
 
   /// Adds decoded phonemes (token ids, without word boundaries or `foreign`). Returns whether anything shown
@@ -1206,11 +1218,22 @@ class WordFollower {
     final dir = _btDir;
     final refBasmala = ref.isBasmala;
     final subTable = _subTable;
+    final isAyahWasl = _isAyahWasl;
+    // `phonemes-v3.txt` stores every ayah in waqf form (omitting final harakah
+    // and tanween). When the reciter continues in wasl across an ayah boundary,
+    // allow up to 2 optional waqf->wasl ending phonemes (a/i/u and ن/ں) right
+    // before `ws` so they are neither shifted into `w0` nor blamed on it.
+    final isAyahStart =
+        ws > 0 &&
+        (refBasmala[ws - 1] == 1 || ref.ayahOf[ws - 1] != ref.ayahOf[ws]);
+    final ayahStartCol = isAyahStart ? (ws - ctxLo) : -1;
 
     prev.fillRange(0, stride, 0.0); // free start in reference context
     for (int i = 1; i <= n; i++) {
       final rowOff = i * stride;
-      final subRow = _obs[obsStart + i - 1] * _base;
+      final obsTok = _obs[obsStart + i - 1];
+      final subRow = obsTok * _base;
+      final waslKind = isAyahWasl[obsTok];
       cur[0] = i.toDouble();
       dir[rowOff] = 2; // insertion
       double prevLeft = i.toDouble();
@@ -1226,7 +1249,11 @@ class WordFollower {
                 : 1.0;
         final cDiag = prevDiag + subTable[subRow + r];
         final upVal = prev[j];
-        final cUp = upVal + 1.0;
+        final insCost =
+            (j == ayahStartCol && waslKind != 0)
+                ? (waslKind == 1 ? 0.05 : 0.15)
+                : 1.0;
+        final cUp = upVal + insCost;
         final cLeft = prevLeft + del;
         double best;
         int d;
@@ -1322,6 +1349,7 @@ class WordFollower {
     double wCost = 0.0;
     double subOrInsCost = 0.0;
     int boundIns = 0;
+    int ayahWaslIns = 0;
     int rightBoundIns = 0;
     int rightBoundCons = 0;
     int wordIns = 0;
@@ -1398,10 +1426,17 @@ class WordFollower {
           }
           if (isShort[o] == 0) coreErr++;
         } else if (posRef == ws || posRef == we) {
-          boundIns++;
-          if (posRef == we) {
-            rightBoundIns++;
-            if (isVowel[o] == 0) rightBoundCons++;
+          if (posRef == ws &&
+              isAyahStart &&
+              isAyahWasl[o] != 0 &&
+              ayahWaslIns < 2) {
+            ayahWaslIns++;
+          } else {
+            boundIns++;
+            if (posRef == we) {
+              rightBoundIns++;
+              if (isVowel[o] == 0) rightBoundCons++;
+            }
           }
         } else if (posRef > nextWs && posRef < nextWe) {
           if (isVowel[o] == 0) nextConsErr++;
@@ -1522,13 +1557,21 @@ class WordFollower {
         }
       }
 
+      // When `nextWord` isn't included in `targetIds` and the reciter didn't
+      // pause after `cur`, clamp the crop tail at `nextMinF` so the onset of
+      // the unbracketed next word doesn't bleed into `cur`'s final vowel.
+      final cropEnd =
+          (!useNext && !effectivePausedAfter && nextMinF >= 0)
+              ? math.min(endF + 6, math.max(endF + 1, nextMinF))
+              : endF + 6;
+
       pendingVerifierSites.add(
         CompletedWordSite(
           wordKey: k,
           ayahIdx: a,
           wordIdx: w,
           cropStartFrame40: math.max(0, startF - 2),
-          cropEndFrame40: endF + 6,
+          cropEndFrame40: cropEnd,
           targetIds: targetIds,
           curStart: prevLen,
           curLen: curLen,

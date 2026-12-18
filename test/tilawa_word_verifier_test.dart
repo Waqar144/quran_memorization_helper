@@ -81,6 +81,59 @@ void main() {
     }
   });
 
+  test('WordFollower clamps cropEndFrame40 when nextWord is not bracketed in targetIds', () {
+    // Surah 30:55 (`وَيَوْمَ تَقُومُ السَّاعَةُ يُقْسِمُ...`): word 2 is
+    // `السَّاعَةُ` (`سAعaتu`) followed immediately by 7-phoneme `يُقْسِمُ`
+    // (`يuقسiمu`). When verification triggers at 5 phonemes of lookahead,
+    // `يُقْسِمُ` is not full yet (`useNext == false`), so cropEndFrame40 must
+    // be clamped near nextWord's onset instead of blindly adding +6 frames.
+    final rum55 = toAbsoluteAyahOffset(29, 54); // 30:55 == 3463
+    final f = WordFollower(
+      ref,
+      tokens,
+      hintAyah: rum55 - 1,
+      hintEndAyah: rum55 + 2,
+      enableMistakeDetection: true,
+    );
+
+    final start = ref.ayahStart[rum55 - 1];
+    final end = ref.ayahStart[rum55 + 1];
+    int frame = 10;
+    int? w2MaxFrame;
+    int? w3MinFrame;
+    for (int i = start; i < end; i += 4) {
+      final chunkEnd = (i + 4 < end) ? i + 4 : end;
+      final ids = <int>[];
+      final frames = <int>[];
+      for (int k = i; k < chunkEnd; k++) {
+        ids.add(ref.ph[k]);
+        frames.add(frame);
+        if (ref.isBasmala[k] == 0 && ref.ayahOf[k] == rum55) {
+          if (ref.wordOf[k] == 2) w2MaxFrame = frame;
+          if (ref.wordOf[k] == 3) w3MinFrame ??= frame;
+        }
+        frame += 2;
+      }
+      f.push(ids, frames: frames);
+    }
+
+    final w2Key = WordFollower.wordKey(rum55, 2);
+    final site = f.pendingVerifierSites.firstWhere((s) => s.wordKey == w2Key);
+    expect(w2MaxFrame, isNotNull);
+    expect(w3MinFrame, isNotNull);
+    expect(
+      site.curStart + site.curLen,
+      equals(site.targetIds.length),
+      reason: 'nextWord (يُقْسِمُ) should not be included in targetIds yet',
+    );
+    expect(
+      site.cropEndFrame40,
+      lessThanOrEqualTo(w3MinFrame!),
+      reason: 'Unbracketed crop tail must not bleed +6 frames into nextWord',
+    );
+    expect(site.cropEndFrame40, greaterThan(w2MaxFrame!));
+  });
+
   testWidgets('Verifier slip label surfaces in session summary and RecitationReviewSheet', (
     tester,
   ) async {
