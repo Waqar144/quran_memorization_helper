@@ -341,6 +341,8 @@ typedef _VerifyWordNative =
       ffi.Int32 checkConsonants,
       ffi.Float shortVowelNeed,
       ffi.Float otherNeed,
+      ffi.Int32 hintCi,
+      ffi.Int32 hintObsId,
       ffi.Pointer<_NativeVerifyResult> outResult,
     );
 typedef _VerifyWordDart =
@@ -356,6 +358,8 @@ typedef _VerifyWordDart =
       int checkConsonants,
       double shortVowelNeed,
       double otherNeed,
+      int hintCi,
+      int hintObsId,
       ffi.Pointer<_NativeVerifyResult> outResult,
     );
 
@@ -625,6 +629,8 @@ class NativeTilawaEngine {
     bool checkConsonants = true,
     double shortVowelNeed = 0.0,
     double otherNeed = 0.0,
+    int hintCi = -1,
+    int hintObsId = -1,
   }) async {
     if (isDisposed || !_verifierLoaded || targetIds.isEmpty) {
       return const WordVerifyResult(
@@ -664,6 +670,8 @@ class NativeTilawaEngine {
             checkConsonants ? 1 : 0,
             shortVowelNeed,
             otherNeed,
+            hintCi,
+            hintObsId,
             pOut,
           );
           final r = pOut.ref;

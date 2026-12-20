@@ -23,6 +23,7 @@ class WordVerifier {
   static constexpr int kCropPad10ms = 6;
   static constexpr int kStreamShift10ms = 8;
   static constexpr float kDefaultShortVowelNeed = 7.1f;
+  static constexpr float kEnsembleShortVowelNeed = 1.0f;
   static constexpr float kDefaultOtherNeed = 7.5f;
   static constexpr float kDefaultVowelLengthNeed = 8.0f;
 
@@ -57,6 +58,8 @@ class WordVerifier {
                  bool check_consonants,
                  float short_vowel_need,
                  float other_need,
+                 int32_t hint_ci,
+                 int32_t hint_obs_id,
                  TilawaVerifyResult* out_result);
 
   void Cleanup();
@@ -80,6 +83,7 @@ class WordVerifier {
   int short_a_id_ = -1;
   int short_i_id_ = -1;
   int short_u_id_ = -1;
+  int long_a_id_ = -1;
   int long_i_id_ = -1;
   int long_u_id_ = -1;
 

@@ -81,28 +81,72 @@ void main() {
     }
   });
 
-  test('WordFollower clamps cropEndFrame40 when nextWord is not bracketed in targetIds', () {
+  test('WordFollower defers v5 queuing until nextWord completes, and clamps when flushed mid-nextWord', () {
     // Surah 30:55 (`وَيَوْمَ تَقُومُ السَّاعَةُ يُقْسِمُ...`): word 2 is
     // `السَّاعَةُ` (`سAعaتu`) followed immediately by 7-phoneme `يُقْسِمُ`
-    // (`يuقسiمu`). When verification triggers at 5 phonemes of lookahead,
-    // `يُقْسِمُ` is not full yet (`useNext == false`), so cropEndFrame40 must
-    // be clamped near nextWord's onset instead of blindly adding +6 frames.
+    // (`يuقسiمu`). During continuous recitation, v5 queuing defers until
+    // `يُقْسِمُ` completes so `targetIds` brackets `prev | cur | next` cleanly.
+    // If the reciter pauses/stops mid-`يُقْسِمُ`, the flushed unbracketed crop
+    // clamps `cropEndFrame40` near `nextWord`'s onset.
     final rum55 = toAbsoluteAyahOffset(29, 54); // 30:55 == 3463
-    final f = WordFollower(
+    final start = ref.ayahStart[rum55 - 1];
+    final end = ref.ayahStart[rum55 + 1];
+
+    // 1. Continuous recitation: nextWord finishes and is bracketed in targetIds.
+    final fCont = WordFollower(
       ref,
       tokens,
       hintAyah: rum55 - 1,
       hintEndAyah: rum55 + 2,
       enableMistakeDetection: true,
     );
-
-    final start = ref.ayahStart[rum55 - 1];
-    final end = ref.ayahStart[rum55 + 1];
     int frame = 10;
-    int? w2MaxFrame;
-    int? w3MinFrame;
     for (int i = start; i < end; i += 4) {
       final chunkEnd = (i + 4 < end) ? i + 4 : end;
+      final ids = <int>[];
+      final frames = <int>[];
+      for (int k = i; k < chunkEnd; k++) {
+        ids.add(ref.ph[k]);
+        frames.add(frame);
+        frame += 2;
+      }
+      fCont.push(ids, frames: frames);
+    }
+    final w2Key = WordFollower.wordKey(rum55, 2);
+    final contSite = fCont.pendingVerifierSites.firstWhere(
+      (s) => s.wordKey == w2Key,
+    );
+    expect(
+      contSite.targetIds.length,
+      greaterThan(contSite.curStart + contSite.curLen),
+      reason: 'Deferred site should bracket completed nextWord (يُقْسِمُ)',
+    );
+
+    // 2. Pause mid-nextWord (after 5 phonemes of `يُقْسِمُ`): flushed unbracketed
+    //    site must still clamp `cropEndFrame40 <= w3MinFrame`.
+    final fMid = WordFollower(
+      ref,
+      tokens,
+      hintAyah: rum55 - 1,
+      hintEndAyah: rum55 + 2,
+      enableMistakeDetection: true,
+    );
+    int w3Count = 0;
+    int stopAt = end;
+    for (int k = start; k < end; k++) {
+      if (ref.isBasmala[k] == 0 && ref.ayahOf[k] == rum55 && ref.wordOf[k] == 3) {
+        w3Count++;
+        if (w3Count == 5) {
+          stopAt = k + 1;
+          break;
+        }
+      }
+    }
+    frame = 10;
+    int? w2MaxFrame;
+    int? w3MinFrame;
+    for (int i = start; i < stopAt; i += 4) {
+      final chunkEnd = (i + 4 < stopAt) ? i + 4 : stopAt;
       final ids = <int>[];
       final frames = <int>[];
       for (int k = i; k < chunkEnd; k++) {
@@ -114,24 +158,26 @@ void main() {
         }
         frame += 2;
       }
-      f.push(ids, frames: frames);
+      fMid.push(ids, frames: frames);
     }
+    fMid.verifyAtPause();
 
-    final w2Key = WordFollower.wordKey(rum55, 2);
-    final site = f.pendingVerifierSites.firstWhere((s) => s.wordKey == w2Key);
+    final midSite = fMid.pendingVerifierSites.firstWhere(
+      (s) => s.wordKey == w2Key,
+    );
     expect(w2MaxFrame, isNotNull);
     expect(w3MinFrame, isNotNull);
     expect(
-      site.curStart + site.curLen,
-      equals(site.targetIds.length),
-      reason: 'nextWord (يُقْسِمُ) should not be included in targetIds yet',
+      midSite.curStart + midSite.curLen,
+      equals(midSite.targetIds.length),
+      reason: 'Paused mid-nextWord site should remain unbracketed',
     );
     expect(
-      site.cropEndFrame40,
+      midSite.cropEndFrame40,
       lessThanOrEqualTo(w3MinFrame!),
       reason: 'Unbracketed crop tail must not bleed +6 frames into nextWord',
     );
-    expect(site.cropEndFrame40, greaterThan(w2MaxFrame!));
+    expect(midSite.cropEndFrame40, greaterThan(w2MaxFrame!));
   });
 
   testWidgets('Verifier slip label surfaces in session summary and RecitationReviewSheet', (

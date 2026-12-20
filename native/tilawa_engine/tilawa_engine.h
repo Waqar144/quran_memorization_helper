@@ -150,6 +150,8 @@ TILAWA_EXPORT int32_t tilawa_engine_verify_word(
     int32_t check_consonants,
     float short_vowel_need,
     float other_need,
+    int32_t hint_ci,
+    int32_t hint_obs_id,
     TilawaVerifyResult* out_result);
 
 #ifdef __cplusplus

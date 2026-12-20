@@ -42,6 +42,10 @@ class CompletedWordSite {
   final int curLen;
   final bool pausedAfter;
 
+  /// Any short-vowel substitutions (`a/i/u` -> different `a/i/u`) observed by
+  /// the streaming Zipformer inside `[ws, we)` during local DP alignment.
+  final List<(int ci, int expId, int obsId)> streamingShortVowelSubs;
+
   const CompletedWordSite({
     required this.wordKey,
     required this.ayahIdx,
@@ -52,6 +56,7 @@ class CompletedWordSite {
     required this.curStart,
     required this.curLen,
     required this.pausedAfter,
+    this.streamingShortVowelSubs = const [],
   });
 }
 
@@ -432,6 +437,7 @@ class WordFollower {
   /// verification by `word-microscope.onnx`. Drained by `Recitation`.
   final List<CompletedWordSite> pendingVerifierSites = [];
   final Set<int> _verifierQueued = {};
+  final List<_PendingWord> _pendingV5Sites = [];
 
   /// Records a second-pass verifier slip on [key] if not already flagged or hinted.
   /// Returns true if the display state changed.
@@ -751,6 +757,7 @@ class WordFollower {
     slipLabels.clear();
     pendingVerifierSites.clear();
     _verifierQueued.clear();
+    _pendingV5Sites.clear();
     _pendingVerify.clear();
     _verifiedClean.clear();
     _sinceMove = 0;
@@ -899,6 +906,12 @@ class WordFollower {
     }
     if (isBacktrack || isInitialLock) {
       _pendingVerify.clear();
+      _pendingV5Sites.clear();
+      if (isBacktrack && !nextCurrent.basmala) {
+        final backKey = wordKey(nextCurrent.ayah, nextCurrent.word);
+        _verifiedClean.removeWhere((k) => k >= backKey);
+        _verifierQueued.removeWhere((k) => k >= backKey);
+      }
     } else if (enableMistakeDetection &&
         end > prevPos &&
         _postLockWordMoves >= _minConfirmedWords) {
@@ -954,6 +967,7 @@ class WordFollower {
 
     if (passed.length > _maxVerifyGapWords) {
       _pendingVerify.clear();
+      _pendingV5Sites.clear();
       return;
     }
 
@@ -1054,6 +1068,56 @@ class WordFollower {
         _verifiedClean.add(pw.key);
       }
     }
+
+    // Drain any clean words whose v5 verifier site was deferred until their
+    // following word completed so `targetIds` can bracket `prev | cur | next`
+    // without chopping off `cur`'s final vowel.
+    if (_pendingV5Sites.isNotEmpty) {
+      final remaining = <_PendingWord>[];
+      for (final pw in _pendingV5Sites) {
+        if (mistakes.contains(pw.key) ||
+            hinted.contains(pw.key) ||
+            _verifierQueued.contains(pw.key)) {
+          continue;
+        }
+        final nextEnd = _nextWordEnd(pw.end);
+        if (end >= nextEnd || end - pw.end >= 18) {
+          _isWordMistake(
+            pw.start,
+            pw.end,
+            end,
+            captureSite: true,
+            pausedAfter: false,
+            forceQueueV5: true,
+            v5Only: true,
+          );
+        } else {
+          remaining.add(pw);
+        }
+      }
+      _pendingV5Sites
+        ..clear()
+        ..addAll(remaining);
+    }
+  }
+
+  /// End index (exclusive) of the first non-basmala word starting at or after
+  /// [afterPos], or [afterPos] if at the end of the Quran.
+  int _nextWordEnd(int afterPos) {
+    int i = afterPos;
+    while (i < ref.length && ref.isBasmala[i] == 1) {
+      i++;
+    }
+    if (i >= ref.length) return afterPos;
+    final na = ref.ayahOf[i];
+    final nw = ref.wordOf[i];
+    while (i < ref.length &&
+        ref.isBasmala[i] == 0 &&
+        ref.ayahOf[i] == na &&
+        ref.wordOf[i] == nw) {
+      i++;
+    }
+    return i;
   }
 
   /// Verifies any remaining words in `_pendingVerify` AND (if finished) the
@@ -1086,6 +1150,7 @@ class WordFollower {
         minRightContext: 2,
         captureSite: true,
         pausedAfter: false,
+        forceQueueV5: true,
       )) {
         if (mistakes.add(pw.key)) {
           mistakeTriggers[pw.key] = 'pause_verify';
@@ -1097,6 +1162,30 @@ class WordFollower {
         }
       } else {
         _verifiedClean.add(pw.key);
+      }
+    }
+
+    // Flush any deferred v5 verifier sites when the reciter pauses/stops so
+    // words whose nextWord was still in progress are still verified.
+    if (_pendingV5Sites.isNotEmpty) {
+      final deferred = List<_PendingWord>.of(_pendingV5Sites);
+      _pendingV5Sites.clear();
+      for (final pw in deferred) {
+        if (mistakes.contains(pw.key) ||
+            hinted.contains(pw.key) ||
+            _verifierQueued.contains(pw.key)) {
+          continue;
+        }
+        _isWordMistake(
+          pw.start,
+          pw.end,
+          _pos,
+          minRightContext: 2,
+          captureSite: true,
+          pausedAfter: false,
+          forceQueueV5: true,
+          v5Only: true,
+        );
       }
     }
 
@@ -1171,6 +1260,8 @@ class WordFollower {
     bool allowSkipHypothesis = true,
     bool captureSite = false,
     bool pausedAfter = false,
+    bool forceQueueV5 = false,
+    bool v5Only = false,
   }) {
     final wLen = we - ws;
     if (wLen <= 0) return false;
@@ -1368,6 +1459,7 @@ class WordFollower {
     int curMaxF = -1;
     int nextMinF = -1;
     int nextMaxF = -1;
+    List<(int ci, int expId, int obsId)>? streamSvSubs;
     int bi = n;
     int bj = bestJ;
     while (bi > 0) {
@@ -1377,7 +1469,8 @@ class WordFollower {
         final r = refPh[rk];
         final obsIdx = obsStart + bi - 1;
         final frame = _obsFrames[obsIdx];
-        final sc = subTable[_obs[obsIdx] * _base + r];
+        final obsTok = _obs[obsIdx];
+        final sc = subTable[obsTok * _base + r];
         if (rk >= ws && rk < we) {
           if (frame >= 0) {
             if (curMinF < 0 || frame < curMinF) curMinF = frame;
@@ -1393,6 +1486,9 @@ class WordFollower {
             subOrInsCost += sc;
             if (isVowel[r] == 0) consErr++;
             if (isShort[r] == 0) coreErr++;
+            if (isShort[r] != 0 && isShort[obsTok] != 0) {
+              (streamSvSubs ??= []).add((rk - ws, r, obsTok));
+            }
           }
         } else if (rk >= nextWs && rk < nextWe) {
           if (frame >= 0) {
@@ -1504,12 +1600,28 @@ class WordFollower {
       final a = ref.ayahOf[ws];
       final w = ref.wordOf[ws];
       final k = wordKey(a, w);
-      if (!_verifierQueued.add(k)) return;
+      if (_verifierQueued.contains(k)) return;
 
       // Detect mid-ayah waqf pause: a >= 400 ms gap (10 frames at 40 ms) before
       // the next word means the reciter paused on this word (dropping final harakah).
       final effectivePausedAfter =
           pausedAfter || (nextMinF >= 0 && (nextMinF - curMaxF) >= 10);
+
+      // If `nextWord` is still in progress (not yet finished in `ctxHi`) and
+      // the reciter didn't pause, defer v5 queuing briefly until `nextWord`
+      // completes so `targetIds` brackets `prev | cur | next` cleanly without
+      // clamping/chopping off `cur`'s final vowel.
+      if (!forceQueueV5 &&
+          !effectivePausedAfter &&
+          nextWs < ctxHi &&
+          !nextWordFull) {
+        if (!_pendingV5Sites.any((e) => e.key == k)) {
+          _pendingV5Sites.add(_PendingWord(ws, we, k, 0.0));
+        }
+        return;
+      }
+
+      if (!_verifierQueued.add(k)) return;
 
       // Keep crop <= ~80 40 ms frames (~3.2s) so it fits within word-microscope's 3.8s max.
       const int maxSpan40 = 78;
@@ -1576,8 +1688,15 @@ class WordFollower {
           curStart: prevLen,
           curLen: curLen,
           pausedAfter: effectivePausedAfter,
+          streamingShortVowelSubs:
+              streamSvSubs != null ? streamSvSubs.reversed.toList() : const [],
         ),
       );
+    }
+
+    if (v5Only) {
+      maybeQueueVerifierSite();
+      return false;
     }
 
     // Fast path: clearly well-matched word doesn't need skip-hypothesis DP.

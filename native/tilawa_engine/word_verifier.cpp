@@ -209,6 +209,7 @@ void WordVerifier::BuildConfusionTable(const std::string& tokens_utf8) {
   short_a_id_ = -1;
   short_i_id_ = -1;
   short_u_id_ = -1;
+  long_a_id_ = -1;
   long_i_id_ = -1;
   long_u_id_ = -1;
 
@@ -239,6 +240,7 @@ void WordVerifier::BuildConfusionTable(const std::string& tokens_utf8) {
   if (auto it = ch_to_id.find("a"); it != ch_to_id.end()) short_a_id_ = it->second;
   if (auto it = ch_to_id.find("i"); it != ch_to_id.end()) short_i_id_ = it->second;
   if (auto it = ch_to_id.find("u"); it != ch_to_id.end()) short_u_id_ = it->second;
+  if (auto it = ch_to_id.find("A"); it != ch_to_id.end()) long_a_id_ = it->second;
   if (auto it = ch_to_id.find("I"); it != ch_to_id.end()) long_i_id_ = it->second;
   if (auto it = ch_to_id.find("U"); it != ch_to_id.end()) long_u_id_ = it->second;
 
@@ -377,6 +379,8 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
                              bool check_consonants,
                              float short_vowel_need,
                              float other_need,
+                             int32_t hint_ci,
+                             int32_t hint_obs_id,
                              TilawaVerifyResult* out_result) {
   if (!out_result) return -1;
   std::memset(out_result, 0, sizeof(*out_result));
@@ -519,6 +523,41 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
       float llr = 0.0f;
       int32_t obs_id = -1;
       WordCtcPhoneLlr(log_probs, t20, a20, b20, exp_id, vocab_, &llr, &obs_id);
+
+      // Ensemble confirmation: when the streaming Zipformer (which carries a
+      // strong Quranic LM prior) already decoded a different short vowel at
+      // this exact phoneme `ci`, score `hint_obs_id` (or its long counterpart)
+      // directly against `exp_id` so a coarticulated consonant (like `و` after
+      // `قُ`) cannot mask the slip, and use the lower confirmation threshold.
+      bool is_stream_hint = false;
+      if (ci == hint_ci &&
+          hint_obs_id >= 2 && hint_obs_id < 64 &&
+          is_short_vowel_[exp_id] && is_short_vowel_[hint_obs_id] &&
+          hint_obs_id != exp_id) {
+        const int32_t a = std::max<int32_t>(0, std::min<int32_t>(t20 - 1, a20));
+        const int32_t b = std::max<int32_t>(a + 1, std::min<int32_t>(t20, b20));
+        const int32_t long_obs =
+            (hint_obs_id == short_a_id_)
+                ? long_a_id_
+                : (hint_obs_id == short_i_id_ ? long_i_id_ : long_u_id_);
+        float exp_pk = -1e30f;
+        float hint_pk = -1e30f;
+        for (int32_t t = a; t < b; ++t) {
+          const float* row = log_probs + static_cast<size_t>(t) * vocab_;
+          if (row[exp_id] > exp_pk) exp_pk = row[exp_id];
+          if (row[hint_obs_id] > hint_pk) hint_pk = row[hint_obs_id];
+          if (long_obs >= 2 && long_obs < vocab_ && row[long_obs] > hint_pk) {
+            hint_pk = row[long_obs];
+          }
+        }
+        const float hint_llr = hint_pk - exp_pk;
+        if (hint_llr >= kEnsembleShortVowelNeed) {
+          obs_id = hint_obs_id;
+          llr = hint_llr;
+          is_stream_hint = true;
+        }
+      }
+
       if (obs_id < 2 || obs_id >= 64) continue;
       const uint8_t cls = confusion_[exp_id][obs_id];
       if (cls == TILAWA_SLIP_NONE) continue;
@@ -526,7 +565,7 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
 
       float need =
           (cls == TILAWA_SLIP_SHORT_VOWEL)
-              ? sv_need
+              ? (is_stream_hint ? kEnsembleShortVowelNeed : sv_need)
               : (cls == TILAWA_SLIP_VOWEL_LENGTH ? vl_need : oth_need);
 
       if (cls == TILAWA_SLIP_SHORT_VOWEL) {

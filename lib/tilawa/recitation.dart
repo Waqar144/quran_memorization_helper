@@ -789,6 +789,10 @@ class Recitation extends ChangeNotifier {
             follower.hinted.contains(site.wordKey)) {
           return;
         }
+        final hintSub =
+            site.streamingShortVowelSubs.isNotEmpty
+                ? site.streamingShortVowelSubs.first
+                : null;
         final res = await eng.verifyWord(
           cropStartFrame40: site.cropStartFrame40,
           cropEndFrame40: site.cropEndFrame40,
@@ -797,6 +801,8 @@ class Recitation extends ChangeNotifier {
           curLen: site.curLen,
           pausedAfter: site.pausedAfter,
           checkConsonants: Settings.instance.enableSimilarLetterCheck,
+          hintCi: hintSub?.$1 ?? -1,
+          hintObsId: hintSub?.$3 ?? -1,
         );
         if (sessionGen != _sessionGen || _follower != follower) return;
         if (res.isSlip) {
