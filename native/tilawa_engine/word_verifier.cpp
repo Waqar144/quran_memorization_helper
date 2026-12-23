@@ -200,8 +200,11 @@ void WordVerifier::Cleanup() {
 
 void WordVerifier::BuildConfusionTable(const std::string& tokens_utf8) {
   std::memset(confusion_, 0, sizeof(confusion_));
+  std::memset(is_soft_labial_pair_, 0, sizeof(is_soft_labial_pair_));
   std::memset(is_short_vowel_, 0, sizeof(is_short_vowel_));
   std::memset(is_vowel_, 0, sizeof(is_vowel_));
+  std::memset(is_emphatic_, 0, sizeof(is_emphatic_));
+  std::memset(is_pharyngeal_, 0, sizeof(is_pharyngeal_));
   ha_id_ = -1;
   ya_id_ = -1;
   waw_id_ = -1;
@@ -232,6 +235,25 @@ void WordVerifier::BuildConfusionTable(const std::string& tokens_utf8) {
   for (const char* lv : {"A", "I", "U"}) {
     auto it = ch_to_id.find(lv);
     if (it != ch_to_id.end()) is_vowel_[it->second] = true;
+  }
+  for (const char* em : {"ص", "ض", "ط", "ظ"}) {
+    auto it = ch_to_id.find(em);
+    if (it != ch_to_id.end()) is_emphatic_[it->second] = true;
+  }
+  for (const char* ph : {"ح", "ع"}) {
+    auto it = ch_to_id.find(ph);
+    if (it != ch_to_id.end()) is_pharyngeal_[it->second] = true;
+  }
+  for (const char* lp : {"وب", "وم"}) {
+    const auto g_cps = SplitUtf8Codepoints(lp);
+    if (g_cps.size() == 2) {
+      auto ita = ch_to_id.find(g_cps[0]);
+      auto itb = ch_to_id.find(g_cps[1]);
+      if (ita != ch_to_id.end() && itb != ch_to_id.end()) {
+        is_soft_labial_pair_[ita->second][itb->second] = true;
+        is_soft_labial_pair_[itb->second][ita->second] = true;
+      }
+    }
   }
   if (auto it = ch_to_id.find("ه"); it != ch_to_id.end()) ha_id_ = it->second;
   if (auto it = ch_to_id.find("ي"); it != ch_to_id.end()) ya_id_ = it->second;
@@ -283,6 +305,11 @@ void WordVerifier::BuildConfusionTable(const std::string& tokens_utf8) {
       }
     }
   }
+}
+
+void WordVerifier::InitTables(const std::string& tokens_utf8, int vocab) {
+  vocab_ = vocab;
+  BuildConfusionTable(tokens_utf8);
 }
 
 bool WordVerifier::Init(const OrtApi* api,
@@ -379,8 +406,7 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
                              bool check_consonants,
                              float short_vowel_need,
                              float other_need,
-                             int32_t hint_ci,
-                             int32_t hint_obs_id,
+                             const uint8_t* hint_obs_ids,
                              TilawaVerifyResult* out_result) {
   if (!out_result) return -1;
   std::memset(out_result, 0, sizeof(*out_result));
@@ -489,6 +515,49 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
   }
 
   const float* log_probs = static_cast<const float*>(lp_raw);
+  const int32_t rc = ScoreLogProbs(log_probs,
+                                   t20,
+                                   target_ids,
+                                   total_len,
+                                   cur_start,
+                                   cur_len,
+                                   paused_after,
+                                   check_consonants,
+                                   short_vowel_need,
+                                   other_need,
+                                   hint_obs_ids,
+                                   out_result);
+
+  api_->ReleaseValue(out_vals[0]);
+  if (out_vals[1]) api_->ReleaseValue(out_vals[1]);
+
+  out_result->infer_us = NowUs() - t_start;
+  return rc;
+}
+
+int32_t WordVerifier::ScoreLogProbs(const float* log_probs,
+                                    int32_t t20,
+                                    const uint8_t* target_ids,
+                                    int32_t total_len,
+                                    int32_t cur_start,
+                                    int32_t cur_len,
+                                    bool paused_after,
+                                    bool check_consonants,
+                                    float short_vowel_need,
+                                    float other_need,
+                                    const uint8_t* hint_obs_ids,
+                                    TilawaVerifyResult* out_result) const {
+  if (!out_result) return -1;
+  std::memset(out_result, 0, sizeof(*out_result));
+  out_result->phoneme_index = -1;
+  out_result->expected_id = -1;
+  out_result->observed_id = -1;
+  if (!log_probs || t20 <= 0 || !target_ids || total_len <= 0 || cur_len <= 0 ||
+      cur_start < 0 || cur_start + cur_len > total_len) {
+    out_result->status = -1;
+    return -1;
+  }
+
   std::vector<std::pair<int32_t, int32_t>> spans;
   const bool aligned =
       CtcViterbiAlign20ms(log_probs, t20, target_ids, total_len, vocab_, &spans);
@@ -525,48 +594,114 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
       WordCtcPhoneLlr(log_probs, t20, a20, b20, exp_id, vocab_, &llr, &obs_id);
 
       // Ensemble confirmation: when the streaming Zipformer (which carries a
-      // strong Quranic LM prior) already decoded a different short vowel at
-      // this exact phoneme `ci`, score `hint_obs_id` (or its long counterpart)
-      // directly against `exp_id` so a coarticulated consonant (like `و` after
-      // `قُ`) cannot mask the slip, and use the lower confirmation threshold.
+      // strong Quranic LM prior) already decoded a different short vowel or a
+      // distinct (non-makharij) Arabic consonant at `ci`, verify that exact
+      // token directly against `exp_id`.
+      const int32_t hint_obs_id =
+          (hint_obs_ids != nullptr) ? static_cast<int32_t>(hint_obs_ids[ci]) : 0;
       bool is_stream_hint = false;
-      if (ci == hint_ci &&
-          hint_obs_id >= 2 && hint_obs_id < 64 &&
-          is_short_vowel_[exp_id] && is_short_vowel_[hint_obs_id] &&
-          hint_obs_id != exp_id) {
+      bool is_distinct_cons_hint = false;
+      if (hint_obs_id >= 2 && hint_obs_id < 64 && hint_obs_id != exp_id) {
         const int32_t a = std::max<int32_t>(0, std::min<int32_t>(t20 - 1, a20));
         const int32_t b = std::max<int32_t>(a + 1, std::min<int32_t>(t20, b20));
-        const int32_t long_obs =
-            (hint_obs_id == short_a_id_)
-                ? long_a_id_
-                : (hint_obs_id == short_i_id_ ? long_i_id_ : long_u_id_);
-        float exp_pk = -1e30f;
-        float hint_pk = -1e30f;
-        for (int32_t t = a; t < b; ++t) {
-          const float* row = log_probs + static_cast<size_t>(t) * vocab_;
-          if (row[exp_id] > exp_pk) exp_pk = row[exp_id];
-          if (row[hint_obs_id] > hint_pk) hint_pk = row[hint_obs_id];
-          if (long_obs >= 2 && long_obs < vocab_ && row[long_obs] > hint_pk) {
-            hint_pk = row[long_obs];
+        if (is_short_vowel_[exp_id] && is_short_vowel_[hint_obs_id]) {
+          // Skip relaxed ensemble threshold in known high-coarticulation
+          // Arabic environments where both models can lean toward the same
+          // phonetic shift on clean recitation:
+          // - Intervocalic `ه`-elision (`V1 ه V2`, e.g. `حُجَّتَهُمْ` `a ه u` -> `u`)
+          // - Kasra retraction after emphatic `ص/ض/ط/ظ` (`i -> u`, e.g. `وَاقْصِدْ`)
+          // - Damma lowering before true pharyngeal `ح/ع` (`u -> a`, e.g. `اُحْشُرُوا`)
+          const bool is_intervocalic_ha_assim =
+              (cur_start + ci + 2 < total_len) &&
+              static_cast<int32_t>(target_ids[cur_start + ci + 1]) == ha_id_ &&
+              static_cast<int32_t>(target_ids[cur_start + ci + 2]) == hint_obs_id;
+          const bool is_emphatic_kasra_backing =
+              (exp_id == short_i_id_ && hint_obs_id == short_u_id_ &&
+               cur_start + ci > 0 &&
+               target_ids[cur_start + ci - 1] < 64 &&
+               is_emphatic_[target_ids[cur_start + ci - 1]]);
+          const bool is_pharyngeal_damma_lowering =
+              (exp_id == short_u_id_ && hint_obs_id == short_a_id_ &&
+               cur_start + ci + 1 < total_len &&
+               target_ids[cur_start + ci + 1] < 64 &&
+               is_pharyngeal_[target_ids[cur_start + ci + 1]]);
+
+          if (!is_intervocalic_ha_assim &&
+              !is_emphatic_kasra_backing &&
+              !is_pharyngeal_damma_lowering) {
+            const int32_t long_obs =
+                (hint_obs_id == short_a_id_)
+                    ? long_a_id_
+                    : (hint_obs_id == short_i_id_ ? long_i_id_ : long_u_id_);
+            float exp_pk = -1e30f;
+            float hint_pk = -1e30f;
+            float other_vowel_pk = -1e30f;
+            for (int32_t t = a; t < b; ++t) {
+              const float* row = log_probs + static_cast<size_t>(t) * vocab_;
+              if (row[exp_id] > exp_pk) exp_pk = row[exp_id];
+              if (row[hint_obs_id] > hint_pk) hint_pk = row[hint_obs_id];
+              if (long_obs >= 2 && long_obs < vocab_ && row[long_obs] > hint_pk) {
+                hint_pk = row[long_obs];
+              }
+              for (int32_t v = 2; v <= vocab_ - 2; ++v) {
+                if (!is_vowel_[v] || v == exp_id || v == hint_obs_id ||
+                    v == long_obs) {
+                  continue;
+                }
+                if (row[v] > other_vowel_pk) other_vowel_pk = row[v];
+              }
+            }
+            const float hint_llr = hint_pk - exp_pk;
+            // Require the hinted vowel to actually be present (non-blank peak)
+            // and beat any competing vowel class so blank/noise frames (e.g.
+            // `كُلٌّ لَّهُ` idgham) cannot trigger an ensemble FP.
+            if (hint_pk >= kEnsembleMinPeakLogProb &&
+                hint_pk >= other_vowel_pk &&
+                hint_llr >= kEnsembleShortVowelNeed) {
+              obs_id = hint_obs_id;
+              llr = hint_llr;
+              is_stream_hint = true;
+            }
           }
-        }
-        const float hint_llr = hint_pk - exp_pk;
-        if (hint_llr >= kEnsembleShortVowelNeed) {
-          obs_id = hint_obs_id;
-          llr = hint_llr;
-          is_stream_hint = true;
+        } else if (!is_vowel_[exp_id] && !is_vowel_[hint_obs_id] &&
+                   confusion_[exp_id][hint_obs_id] == TILAWA_SLIP_NONE &&
+                   !is_soft_labial_pair_[exp_id][hint_obs_id]) {
+          // Streaming + verifier agreement on a distinct (non-makharij) Arabic
+          // consonant substitution (e.g. `تَفْرَحُونَ` -> `تَمْرَحُونَ`, `ف -> م`).
+          float exp_pk = -1e30f;
+          float hint_pk = -1e30f;
+          for (int32_t t = a; t < b; ++t) {
+            const float* row = log_probs + static_cast<size_t>(t) * vocab_;
+            if (row[exp_id] > exp_pk) exp_pk = row[exp_id];
+            if (row[hint_obs_id] > hint_pk) hint_pk = row[hint_obs_id];
+          }
+          const float hint_llr = hint_pk - exp_pk;
+          if (hint_pk >= kEnsembleMinPeakLogProb &&
+              hint_llr >= kEnsembleDistinctConsonantNeed) {
+            obs_id = hint_obs_id;
+            llr = hint_llr;
+            is_distinct_cons_hint = true;
+          }
         }
       }
 
       if (obs_id < 2 || obs_id >= 64) continue;
-      const uint8_t cls = confusion_[exp_id][obs_id];
+      const uint8_t cls =
+          is_distinct_cons_hint ? static_cast<uint8_t>(TILAWA_SLIP_CONSONANT)
+                                : confusion_[exp_id][obs_id];
       if (cls == TILAWA_SLIP_NONE) continue;
-      if (cls == TILAWA_SLIP_CONSONANT && !check_consonants) continue;
+      if (cls == TILAWA_SLIP_CONSONANT &&
+          !is_distinct_cons_hint &&
+          !check_consonants) {
+        continue;
+      }
 
       float need =
           (cls == TILAWA_SLIP_SHORT_VOWEL)
               ? (is_stream_hint ? kEnsembleShortVowelNeed : sv_need)
-              : (cls == TILAWA_SLIP_VOWEL_LENGTH ? vl_need : oth_need);
+              : (is_distinct_cons_hint
+                     ? kEnsembleDistinctConsonantNeed
+                     : (cls == TILAWA_SLIP_VOWEL_LENGTH ? vl_need : oth_need));
 
       if (cls == TILAWA_SLIP_SHORT_VOWEL) {
         // 1. Diphthong monophthongization guard: in phonemes-v3.txt, `iيC` and
@@ -608,10 +743,11 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
           need += 1.2f;
         }
 
-        // 4. Misrecognized carrier consonant guard: if the local verifier
+        // 4. Misrecognized carrier/coda consonant guard: if the local verifier
         //    strongly prefers an unrelated (non-confusion) consonant right
-        //    before this short vowel (e.g. emphatic `ط` misheard as `ق` in
-        //    شَاطِئِ), the forced-aligned vowel posterior is unreliable.
+        //    before or right after this short vowel (e.g. emphatic `ط` misheard
+        //    as `ق` in شَاطِئِ, or `ج` collapsed onto `ز` in تُجْزَوْنَ), the
+        //    forced-aligned vowel posterior is unreliable.
         if (ci > 0) {
           const int32_t prev_id =
               static_cast<int32_t>(target_ids[cur_start + ci - 1]);
@@ -624,6 +760,22 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
             if (prev_obs >= 2 && prev_obs < 64 &&
                 confusion_[prev_id][prev_obs] == TILAWA_SLIP_NONE &&
                 prev_llr >= 5.0f) {
+              continue;
+            }
+          }
+        }
+        if (ci + 1 < cur_len) {
+          const int32_t next_id =
+              static_cast<int32_t>(target_ids[cur_start + ci + 1]);
+          if (next_id >= 2 && next_id < 64 && !is_vowel_[next_id]) {
+            const auto [na20, nb20] = spans[cur_start + ci + 1];
+            float next_llr = 0.0f;
+            int32_t next_obs = -1;
+            WordCtcPhoneLlr(log_probs, t20, na20, nb20, next_id, vocab_,
+                            &next_llr, &next_obs);
+            if (next_obs >= 2 && next_obs < 64 &&
+                confusion_[next_id][next_obs] == TILAWA_SLIP_NONE &&
+                next_llr >= 5.0f) {
               continue;
             }
           }
@@ -641,10 +793,6 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
     }
   }
 
-  api_->ReleaseValue(out_vals[0]);
-  if (out_vals[1]) api_->ReleaseValue(out_vals[1]);
-
-  out_result->infer_us = NowUs() - t_start;
   if (!aligned) {
     out_result->status = 2;  // skipped (unalignable crop)
     return 2;

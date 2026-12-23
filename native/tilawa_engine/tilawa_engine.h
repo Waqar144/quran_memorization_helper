@@ -135,8 +135,11 @@ TILAWA_EXPORT int32_t tilawa_engine_load_verifier(
 // Runs the word verifier on the rolling 10 ms fbank history covering 40 ms
 // frames `[crop_start_frame40, crop_end_frame40)` for `target_ids[0..total_len)`
 // (prev + cur + next word phoneme IDs), scoring `target_ids[cur_start .. cur_start + cur_len)`.
-// If `short_vowel_need <= 0` or `other_need <= 0`, upstream defaults (6.0 / 6.8) are used.
+// If `short_vowel_need <= 0` or `other_need <= 0`, upstream defaults are used.
 // Set `check_consonants = 0` to skip similar-letter (makharij) consonant slips.
+// `hint_obs_ids` is an optional array of length `cur_len` (may be NULL) where
+// non-zero entries give the streaming-observed token ID at each phoneme index
+// `ci` for ensemble confirmation of short-vowel and distinct-letter slips.
 // Returns `out_result->status` (0 = clean, 1 = slip, 2 = skipped, -1 = error).
 TILAWA_EXPORT int32_t tilawa_engine_verify_word(
     TilawaEngine* engine,
@@ -150,8 +153,7 @@ TILAWA_EXPORT int32_t tilawa_engine_verify_word(
     int32_t check_consonants,
     float short_vowel_need,
     float other_need,
-    int32_t hint_ci,
-    int32_t hint_obs_id,
+    const uint8_t* hint_obs_ids,
     TilawaVerifyResult* out_result);
 
 #ifdef __cplusplus

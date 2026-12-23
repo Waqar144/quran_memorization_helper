@@ -341,8 +341,7 @@ typedef _VerifyWordNative =
       ffi.Int32 checkConsonants,
       ffi.Float shortVowelNeed,
       ffi.Float otherNeed,
-      ffi.Int32 hintCi,
-      ffi.Int32 hintObsId,
+      ffi.Pointer<ffi.Uint8> hintObsIds,
       ffi.Pointer<_NativeVerifyResult> outResult,
     );
 typedef _VerifyWordDart =
@@ -358,8 +357,7 @@ typedef _VerifyWordDart =
       int checkConsonants,
       double shortVowelNeed,
       double otherNeed,
-      int hintCi,
-      int hintObsId,
+      ffi.Pointer<ffi.Uint8> hintObsIds,
       ffi.Pointer<_NativeVerifyResult> outResult,
     );
 
@@ -629,8 +627,7 @@ class NativeTilawaEngine {
     bool checkConsonants = true,
     double shortVowelNeed = 0.0,
     double otherNeed = 0.0,
-    int hintCi = -1,
-    int hintObsId = -1,
+    Uint8List? hintObsIds,
   }) async {
     if (isDisposed || !_verifierLoaded || targetIds.isEmpty) {
       return const WordVerifyResult(
@@ -646,18 +643,29 @@ class NativeTilawaEngine {
     final handleAddr = _handle.address;
     final libPath = _engineLibPath;
     final idsCopy = Uint8List.fromList(targetIds);
+    final hintsCopy =
+        (hintObsIds != null && hintObsIds.length == curLen)
+            ? Uint8List.fromList(hintObsIds)
+            : null;
     _inFlightBgCalls++;
     try {
       final raw = await Isolate.run(() {
         final bg = _TilawaBindings.load(libPath: libPath);
         final h = ffi.Pointer<_TilawaEngineOpaque>.fromAddress(handleAddr);
         final pIds = bg.alloc(idsCopy.length).cast<ffi.Uint8>();
+        final pHints =
+            hintsCopy != null
+                ? bg.alloc(hintsCopy.length).cast<ffi.Uint8>()
+                : ffi.nullptr.cast<ffi.Uint8>();
         final pOut =
             bg
                 .alloc(ffi.sizeOf<_NativeVerifyResult>())
                 .cast<_NativeVerifyResult>();
         try {
           pIds.asTypedList(idsCopy.length).setAll(0, idsCopy);
+          if (hintsCopy != null) {
+            pHints.asTypedList(hintsCopy.length).setAll(0, hintsCopy);
+          }
           bg.verifyWord(
             h,
             cropStartFrame40,
@@ -670,8 +678,7 @@ class NativeTilawaEngine {
             checkConsonants ? 1 : 0,
             shortVowelNeed,
             otherNeed,
-            hintCi,
-            hintObsId,
+            pHints,
             pOut,
           );
           final r = pOut.ref;
@@ -686,6 +693,7 @@ class NativeTilawaEngine {
           );
         } finally {
           bg.free(pIds.cast());
+          if (pHints != ffi.nullptr) bg.free(pHints.cast());
           bg.free(pOut.cast());
         }
       });

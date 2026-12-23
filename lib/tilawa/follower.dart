@@ -46,6 +46,11 @@ class CompletedWordSite {
   /// the streaming Zipformer inside `[ws, we)` during local DP alignment.
   final List<(int ci, int expId, int obsId)> streamingShortVowelSubs;
 
+  /// Any distinct (non-makharij, non-labial-waw) consonant substitutions
+  /// observed by the streaming Zipformer inside `[ws, we)` during local DP
+  /// alignment (e.g. `ف -> م` in `تَفْرَحُونَ` -> `تَمْرَحُونَ`).
+  final List<(int ci, int expId, int obsId)> streamingConsonantSubs;
+
   const CompletedWordSite({
     required this.wordKey,
     required this.ayahIdx,
@@ -57,7 +62,29 @@ class CompletedWordSite {
     required this.curLen,
     required this.pausedAfter,
     this.streamingShortVowelSubs = const [],
+    this.streamingConsonantSubs = const [],
   });
+
+  /// Packs per-position streaming substitution hints into a `curLen`-byte
+  /// array (`0` = no hint) for `tilawa_engine_verify_word`, or returns `null`
+  /// when there are no hints.
+  Uint8List? buildHintObsIds() {
+    if (streamingShortVowelSubs.isEmpty && streamingConsonantSubs.isEmpty) {
+      return null;
+    }
+    final hints = Uint8List(curLen);
+    for (final (ci, _, obsId) in streamingShortVowelSubs) {
+      if (ci >= 0 && ci < curLen && obsId > 0 && obsId < 256) {
+        hints[ci] = obsId;
+      }
+    }
+    for (final (ci, _, obsId) in streamingConsonantSubs) {
+      if (ci >= 0 && ci < curLen && obsId > 0 && obsId < 256) {
+        hints[ci] = obsId;
+      }
+    }
+    return hints;
+  }
 }
 
 const int _gram = 5;
@@ -350,6 +377,10 @@ class PhonemeCosts {
   // Tokens that legitimately appear as waqf->wasl endings after an ayah boundary
   // (omitted in phonemes-v3.txt): 1 = short vowel (a/i/u), 2 = tanween nasal (ن/ں).
   final Uint8List isAyahWasl = Uint8List(_base);
+  // Flat `_base * _base` table marking acoustically similar consonant pairs
+  // (makharij confusion groups + labial `و↔ب`/`و↔م`) that should be judged by
+  // the acoustic verifier rather than triggering streaming `immediate_sub`.
+  final Uint8List isSoftConsPair = Uint8List(_base * _base);
   final Float64List subTable = Float64List(_base * _base);
 
   PhonemeCosts(List<String> tokens) {
@@ -371,6 +402,33 @@ class PhonemeCosts {
       final idx = tokens.indexOf(v);
       if (idx >= 0 && idx + 1 < _base) {
         isVowel[idx + 1] = 1;
+      }
+    }
+    const softGroups = [
+      'قك',
+      'صس',
+      'ضد',
+      'طت',
+      'حه',
+      'عء',
+      'ذزد',
+      'ثست',
+      'ظذزض',
+      'خحغ',
+      'شس',
+      'وب',
+      'وم',
+    ];
+    for (final g in softGroups) {
+      final ids = <int>[];
+      for (final r in g.runes) {
+        final idx = tokens.indexOf(String.fromCharCode(r));
+        if (idx >= 0 && idx + 1 < _base) ids.add(idx + 1);
+      }
+      for (final a in ids) {
+        for (final b in ids) {
+          if (a != b) isSoftConsPair[a * _base + b] = 1;
+        }
       }
     }
     subTable.fillRange(0, subTable.length, 1.0);
@@ -540,6 +598,7 @@ class WordFollower {
   final Uint8List _isShortVowel;
   final Uint8List _isVowel;
   final Uint8List _isAyahWasl;
+  final Uint8List _isSoftConsPair;
   final Float64List _subTable;
 
   // Reusable DP rows (grown only when window width exceeds capacity; zero per-step allocs).
@@ -578,6 +637,7 @@ class WordFollower {
        _isShortVowel = costs.isShortVowel,
        _isVowel = costs.isVowel,
        _isAyahWasl = costs.isAyahWasl,
+       _isSoftConsPair = costs.isSoftConsPair,
        _subTable = costs.subTable;
 
   /// Adds decoded phonemes (token ids, without word boundaries or `foreign`). Returns whether anything shown
@@ -623,15 +683,17 @@ class WordFollower {
     if (end > _pos && lastCost <= _accept) {
       bool acceptMove = true;
       double moveRecentCost = lastCost;
-      // Guard against `_tail` creeping forward on wrong/unrelated speech while
-      // the older prefix of the 28-phoneme window still matches cleanly.
+      // Guard against `_tail` creeping forward on wrong/unrelated speech or a
+      // single-word repetition while the older prefix of the 28-phoneme window
+      // still matches cleanly: require the freshest 6 phonemes to match PAST
+      // `_pos`, not back onto the word we just finished.
       if (hLen >= 6) {
         const recentLen = 6;
         final rStart = _obs.length - recentLen;
         final rLo = math.max(lo, _pos - 6);
         final rHi = math.min(hi, end + 4);
         if (rHi > rLo) {
-          final (_, rCost, _) = _alignWithRunnerUp(
+          final (rEnd, rCost, _) = _alignWithRunnerUp(
             _obs,
             rStart,
             recentLen,
@@ -640,7 +702,7 @@ class WordFollower {
             end,
           );
           moveRecentCost = rCost / recentLen;
-          if (moveRecentCost > 0.38) {
+          if (moveRecentCost > 0.38 || rEnd <= _pos || rEnd < end - 2) {
             acceptMove = false;
           }
         }
@@ -655,6 +717,54 @@ class WordFollower {
     }
 
     _sinceMove += phonemes.length;
+
+    // Tolerate a single-word Hifz repetition after a breath/pause (e.g.
+    // `رَبَّنَا ... رَبَّنَا وَسِعْتَ` where the repeated word is 4–7 phonemes,
+    // shorter than `_backtrackMinPhonemes`, or arrives in the same 320 ms chunk
+    // as the first 1–3 phonemes of the next word): if the prefix of `_sinceMove`
+    // cleanly matches the word just finished at `_pos`, advance
+    // `_obsSegmentStart` to that fresh utterance so the duplicate neither
+    // triggers a stall nor bleeds into `boundIns` of the following word.
+    if (_sinceMove >= 4 &&
+        _pos > lo &&
+        ref.isBasmala[_pos - 1] == 0) {
+      final pa = ref.ayahOf[_pos - 1];
+      final pw = ref.wordOf[_pos - 1];
+      int prevWStart = _pos - 1;
+      while (prevWStart > lo &&
+          ref.isBasmala[prevWStart - 1] == 0 &&
+          ref.ayahOf[prevWStart - 1] == pa &&
+          ref.wordOf[prevWStart - 1] == pw) {
+        prevWStart--;
+      }
+      final prevWLen = _pos - prevWStart;
+      if (prevWLen >= 4 && _sinceMove <= prevWLen + 4) {
+        // The first 1–3 phonemes of the repeated word may have arrived in the
+        // same chunk that finished the original utterance (before `_sinceMove`
+        // started counting), so check up to 3 phonemes earlier while ensuring
+        // `repStart >= _obsSegmentStart + prevWLen` (never matching the original).
+        final minRepStart = _obsSegmentStart + prevWLen;
+        for (int back = 0; back <= 3; back++) {
+          final repStart = _obs.length - _sinceMove - back;
+          if (repStart < minRepStart) break;
+          if (repStart + prevWLen > _obs.length) continue;
+          final (repEnd, repCost, _) = _alignWithRunnerUp(
+            _obs,
+            repStart,
+            prevWLen,
+            prevWStart,
+            _pos,
+            _pos,
+          );
+          if (repEnd == _pos && repCost / prevWLen <= 0.15) {
+            _obsSegmentStart = repStart;
+            _sinceMove = _obs.length - (repStart + prevWLen);
+            _mistakeGivenAtPos = false;
+            return false;
+          }
+        }
+      }
+    }
 
     // Tolerate natural Hifz backtracking / restarting an ayah: align ONLY the
     // fresh phonemes heard since stalling (`_sinceMove`) against earlier
@@ -1449,6 +1559,7 @@ class WordFollower {
     int wNear = 0;
     int consMatched = 0;
     int consErr = 0;
+    int hardConsErr = 0;
     int coreErr = 0;
     int nextConsMatched = 0;
     int nextConsErr = 0;
@@ -1460,6 +1571,7 @@ class WordFollower {
     int nextMinF = -1;
     int nextMaxF = -1;
     List<(int ci, int expId, int obsId)>? streamSvSubs;
+    List<(int ci, int expId, int obsId)>? streamConsSubs;
     int bi = n;
     int bj = bestJ;
     while (bi > 0) {
@@ -1484,7 +1596,18 @@ class WordFollower {
             wNear++;
           } else {
             subOrInsCost += sc;
-            if (isVowel[r] == 0) consErr++;
+            if (isVowel[r] == 0) {
+              consErr++;
+              final isSoft =
+                  isVowel[obsTok] == 0 &&
+                  _isSoftConsPair[obsTok * _base + r] != 0;
+              if (!isSoft) {
+                hardConsErr++;
+                if (isVowel[obsTok] == 0) {
+                  (streamConsSubs ??= []).add((rk - ws, r, obsTok));
+                }
+              }
+            }
             if (isShort[r] == 0) coreErr++;
             if (isShort[r] != 0 && isShort[obsTok] != 0) {
               (streamSvSubs ??= []).add((rk - ws, r, obsTok));
@@ -1518,6 +1641,7 @@ class WordFollower {
           wordIns++;
           if (isVowel[o] == 0) {
             consErr++;
+            hardConsErr++;
             wordInsCons++;
           }
           if (isShort[o] == 0) coreErr++;
@@ -1543,7 +1667,10 @@ class WordFollower {
         final r = refPh[rk];
         if (rk >= ws && rk < we) {
           wCost += isShort[r] != 0 ? 0.5 : 1.0;
-          if (isVowel[r] == 0) consErr++;
+          if (isVowel[r] == 0) {
+            consErr++;
+            hardConsErr++;
+          }
           if (isShort[r] == 0) coreErr++;
         } else if (rk >= nextWs && rk < nextWe) {
           if (isVowel[r] == 0) nextConsErr++;
@@ -1602,10 +1729,12 @@ class WordFollower {
       final k = wordKey(a, w);
       if (_verifierQueued.contains(k)) return;
 
-      // Detect mid-ayah waqf pause: a >= 400 ms gap (10 frames at 40 ms) before
+      // Detect mid-ayah waqf pause: a >= 640 ms gap (16 frames at 40 ms) before
       // the next word means the reciter paused on this word (dropping final harakah).
+      // Shorter 400–600 ms gaps naturally occur across shadda holds and 2-harakah
+      // ghunnah/madd without pausing (e.g. `حَيًّا وَيَحِقَّ الْقَوْلُ`).
       final effectivePausedAfter =
-          pausedAfter || (nextMinF >= 0 && (nextMinF - curMaxF) >= 10);
+          pausedAfter || (nextMinF >= 0 && (nextMinF - curMaxF) >= 16);
 
       // If `nextWord` is still in progress (not yet finished in `ctxHi`) and
       // the reciter didn't pause, defer v5 queuing briefly until `nextWord`
@@ -1629,12 +1758,12 @@ class WordFollower {
       int endF = curMaxF;
       bool usePrev = false;
       bool useNext = false;
-      // Only include prevWord if it is acoustically adjacent (< 400 ms gap),
+      // Only include prevWord if it is acoustically adjacent (< 640 ms gap),
       // so a long silence before this word doesn't skew per-crop CMVN.
       if (prevWs < prevWe &&
           prevMinF >= 0 &&
           prevMaxF >= 0 &&
-          (curMinF - prevMaxF) < 10 &&
+          (curMinF - prevMaxF) < 16 &&
           prevMinF <= startF &&
           (endF - prevMinF) <= maxSpan40) {
         startF = prevMinF;
@@ -1690,6 +1819,10 @@ class WordFollower {
           pausedAfter: effectivePausedAfter,
           streamingShortVowelSubs:
               streamSvSubs != null ? streamSvSubs.reversed.toList() : const [],
+          streamingConsonantSubs:
+              streamConsSubs != null
+                  ? streamConsSubs.reversed.toList()
+                  : const [],
         ),
       );
     }
@@ -1705,9 +1838,17 @@ class WordFollower {
       return false;
     }
 
+    // Require substantial content words (>= 3 consonants, >= 2 consonant errors,
+    // and at least 1 non-soft consonant error) for streaming `isSub` so short
+    // 2-consonant function words (`قُلِ`, `عَنِ`, `أَنْ`, `هُوَ` — frequently
+    // compressed/transposed by CTC at fast Hadr pace or after ayah-boundary
+    // breaths) and soft makharij/labial confusions (`وَتَرَىٰ` -> `مaطرA`) are
+    // verified acoustically by `word-microscope.onnx` instead.
     final isSub =
         wDelMax >= 2.5 &&
-        consTotal >= 2 &&
+        consTotal >= 3 &&
+        consErr >= 2 &&
+        hardConsErr >= 1 &&
         consErrRate >= 0.50 &&
         consMatchRate <= 0.70 &&
         hasSpokenMismatch &&

@@ -646,8 +646,7 @@ TILAWA_EXPORT int32_t tilawa_engine_verify_word(
     int32_t check_consonants,
     float short_vowel_need,
     float other_need,
-    int32_t hint_ci,
-    int32_t hint_obs_id,
+    const uint8_t* hint_obs_ids,
     TilawaVerifyResult* out_result) {
   if (!out_result) return -1;
   std::memset(out_result, 0, sizeof(*out_result));
@@ -675,8 +674,7 @@ TILAWA_EXPORT int32_t tilawa_engine_verify_word(
       check_consonants != 0,
       short_vowel_need,
       other_need,
-      hint_ci,
-      hint_obs_id,
+      hint_obs_ids,
       out_result);
 }
 

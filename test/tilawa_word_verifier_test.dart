@@ -180,6 +180,158 @@ void main() {
     expect(midSite.cropEndFrame40, greaterThan(w2MaxFrame!));
   });
 
+  test('WordFollower keeps prev/next context across shadda/ghunnah gaps (< 16 frames) and flags >= 16 as paused', () {
+    // Regression from Ya-Sin 36:70 w4 (`وَّيَحِقَّ` `وaيaحiقa`): a 15-frame
+    // ghunnah gap after `حَيًّا` and a 10-frame shadda gap before `الْقَوْلُ`
+    // are continuous recitation, not waqf pauses, so `prev | cur | next` must
+    // stay bracketed and `streamingShortVowelSubs` (`ci=3 a->u`) must pack into
+    // `buildHintObsIds()`.
+    final yasin70 = toAbsoluteAyahOffset(35, 69); // 36:70 == 3774
+    final start = ref.ayahStart[yasin70 - 1];
+    final end = ref.ayahStart[yasin70 + 1];
+    final uId = tokens.indexOf('u') + 1;
+    final aId = tokens.indexOf('a') + 1;
+
+    CompletedWordSite runWithGaps(int beforeW4Gap, int afterW4Gap) {
+      final f = WordFollower(
+        ref,
+        tokens,
+        hintAyah: yasin70 - 1,
+        hintEndAyah: yasin70 + 1,
+        enableMistakeDetection: true,
+      );
+      int frame = 10;
+      int? prevWord;
+      final ids = <int>[];
+      final frames = <int>[];
+      int w4IdxInWord = 0;
+      for (int k = start; k < end; k++) {
+        final isW4 = ref.isBasmala[k] == 0 && ref.ayahOf[k] == yasin70 && ref.wordOf[k] == 4;
+        final isW5 = ref.isBasmala[k] == 0 && ref.ayahOf[k] == yasin70 && ref.wordOf[k] == 5;
+        if (isW4 && prevWord != 4) {
+          frame += beforeW4Gap;
+          w4IdxInWord = 0;
+        } else if (isW5 && prevWord == 4) {
+          frame += afterW4Gap;
+        } else {
+          frame += 2;
+        }
+        prevWord = (ref.isBasmala[k] == 0 && ref.ayahOf[k] == yasin70) ? ref.wordOf[k] : -1;
+        var tok = ref.ph[k];
+        if (isW4) {
+          if (w4IdxInWord == 3 && tok == aId) tok = uId; // وَيَحِقَّ -> وَيُحِقَّ
+          w4IdxInWord++;
+        }
+        ids.add(tok);
+        frames.add(frame);
+      }
+      for (int i = 0; i < ids.length; i += 4) {
+        final e = (i + 4 < ids.length) ? i + 4 : ids.length;
+        f.push(ids.sublist(i, e), frames: frames.sublist(i, e));
+      }
+      f.verifyAtPause();
+      return f.pendingVerifierSites.firstWhere(
+        (s) => s.wordKey == WordFollower.wordKey(yasin70, 4),
+      );
+    }
+
+    final contSite = runWithGaps(15, 10);
+    expect(contSite.pausedAfter, isFalse);
+    expect(contSite.curStart, greaterThan(0), reason: 'prevWord (حَيًّا) included at 15-frame gap');
+    expect(
+      contSite.targetIds.length,
+      greaterThan(contSite.curStart + contSite.curLen),
+      reason: 'nextWord (الْقَوْلُ) included at 10-frame gap',
+    );
+    final hints = contSite.buildHintObsIds();
+    expect(hints, isNotNull);
+    expect(hints![3], equals(uId));
+
+    final pausedSite = runWithGaps(20, 16);
+    expect(pausedSite.pausedAfter, isTrue);
+    expect(pausedSite.curStart, equals(0));
+    expect(pausedSite.targetIds.length, equals(pausedSite.curLen));
+  });
+
+  test('CompletedWordSite records distinct consonant hints (40:75 تَفْرَحُوْنَ -> تَمْرَحُوْنَ) and skips soft pairs', () {
+    // Regression from Ghafir 40:75 w3 (`تَفْرَحُوْنَ` `تaفرaحUنa`): reciting
+    // `تَمْرَحُونَ` (`تaمرaحUنa`) substitutes distinct consonant `ف -> م` at
+    // `ci=2`, which must be packed into `streamingConsonantSubs` and
+    // `buildHintObsIds()` for verifier confirmation.
+    final ghafir75 = toAbsoluteAyahOffset(39, 74); // 40:75 == 4207
+    final faId = tokens.indexOf('ف') + 1;
+    final mimId = tokens.indexOf('م') + 1;
+    final f = WordFollower(
+      ref,
+      tokens,
+      hintAyah: ghafir75 - 1,
+      hintEndAyah: ghafir75 + 1,
+      enableMistakeDetection: true,
+    );
+
+    final start = ref.ayahStart[ghafir75 - 1];
+    final end = ref.ayahStart[ghafir75 + 1];
+    int frame = 10;
+    int w3Pos = 0;
+    for (int i = start; i < end; i += 4) {
+      final chunkEnd = (i + 4 < end) ? i + 4 : end;
+      final ids = <int>[];
+      final frames = <int>[];
+      for (int k = i; k < chunkEnd; k++) {
+        var tok = ref.ph[k];
+        if (ref.isBasmala[k] == 0 && ref.ayahOf[k] == ghafir75 && ref.wordOf[k] == 3) {
+          if (w3Pos == 2 && tok == faId) tok = mimId;
+          w3Pos++;
+        }
+        ids.add(tok);
+        frames.add(frame);
+        frame += 2;
+      }
+      f.push(ids, frames: frames);
+    }
+    f.verifyAtPause();
+
+    final site = f.pendingVerifierSites.firstWhere(
+      (s) => s.wordKey == WordFollower.wordKey(ghafir75, 3),
+    );
+    expect(site.streamingConsonantSubs, contains((2, faId, mimId)));
+    final hints = site.buildHintObsIds();
+    expect(hints, isNotNull);
+    expect(hints![2], equals(mimId));
+
+    // Soft makharij / labial-waw pairs (e.g. `وَتَرٰي` -> `مaطرA` in 45:28 w0)
+    // must NOT be emitted as distinct-consonant hints.
+    final jathiyah28 = toAbsoluteAyahOffset(44, 27); // 45:28 == 4500
+    final idOf = {for (int i = 0; i < tokens.length; i++) tokens[i]: i + 1};
+    final softIds = [
+      for (final ch
+          in 'لiلAهiمuلكuسaمAوAتiوaلءaرضiوaيaومaتaقUمuسAعaتuيaومaءiذiيaخسaرuلمuبطiلUنaمaطرAكuلaءuمaتiں'
+              .runes
+              .map(String.fromCharCode))
+        idOf[ch]!,
+    ];
+    final fSoft = WordFollower(
+      ref,
+      tokens,
+      hintAyah: jathiyah28 - 2,
+      hintEndAyah: jathiyah28 + 2,
+      enableMistakeDetection: true,
+    );
+    frame = 10;
+    for (int i = 0; i < softIds.length; i += 4) {
+      final chunkEnd = (i + 4 < softIds.length) ? i + 4 : softIds.length;
+      fSoft.push(
+        softIds.sublist(i, chunkEnd),
+        frames: [for (int j = i; j < chunkEnd; j++) frame += 2],
+      );
+    }
+    fSoft.verifyAtPause();
+    final softSite = fSoft.pendingVerifierSites.firstWhere(
+      (s) => s.wordKey == WordFollower.wordKey(jathiyah28, 0),
+    );
+    expect(softSite.streamingConsonantSubs, isEmpty);
+  });
+
   testWidgets('Verifier slip label surfaces in session summary and RecitationReviewSheet', (
     tester,
   ) async {

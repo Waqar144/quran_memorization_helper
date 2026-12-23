@@ -1055,6 +1055,128 @@ void main() {
     );
   });
 
+  test('WordFollower does not false-flag 2-consonant function words on streaming CTC glitches', () {
+    final ref = Reference.buildFromText(phonemesText, tokens, surahStarts);
+    final idOf = {for (int i = 0; i < tokens.length; i++) tokens[i]: i + 1};
+    List<int> phOf(String s) => [
+      for (final ch in s.runes.map(String.fromCharCode)) idOf[ch]!,
+    ];
+
+    final cases = [
+      (
+        '37:28 w4 عَنِ (عaنi -> عaلa)',
+        toAbsoluteAyahOffset(36, 27),
+        4,
+        'ستaسلiمUنaوaءaقبaلaبaعضuهuمعaلAبaعضiيaتaسAءaلUنaقAلUءiنaكuمكuںتuمتaءتUنaنAعaلaليaمIنi',
+      ),
+      (
+        '39:14 w0 قُلِ (قuلi -> وaلi)',
+        toAbsoluteAyahOffset(38, 13),
+        0,
+        'تuلiءaنءaكUنaءaبaلaلمuسلiمIنaقuلءiنIءaخAفuءiنعaصaيتuرaبIعaذAبaيaومiنعaظIمiوaلiلAهaءaعبuدu',
+      ),
+      (
+        '45:26 w0 قُلِ (قuلi -> وaلi)',
+        toAbsoluteAyahOffset(44, 25),
+        0,
+        'iمءAيAتuنAبaيiنAتiمAكAنaحuجaتuهuمءiلAءaںقAلuءتUبiءAبAءiنAءiںكuںتuمصAدiقIنaوaلiلAهuيuحيIكuم',
+      ),
+      (
+        '39:56 w0 اَنْ (ءaں -> لمں)',
+        toAbsoluteAyahOffset(38, 55),
+        0,
+        'ںزiلaءiلaيكuمiرaبiكuمiںقaبلiءaيaءتiيaكuمuلعaذAبuبaغتaتaوaءaںتuملAتaشعuرUنaلمںتaقUلaنaفسu',
+      ),
+      (
+        '40:13 w0 هُوَ (هuوa -> وaua)',
+        toAbsoluteAyahOffset(39, 12),
+        0,
+        'aلAهuوaحدaهUكaفaرتuموaءiيuشرiكبiهIتuءمiنUفaلحuكمuلiلAهiلعaلiيiلكaبIرiوauaلaذIيuرIكuم',
+      ),
+    ];
+
+    for (final (label, ayahIdx, wordIdx, streamStr) in cases) {
+      final stream = phOf(streamStr);
+      final f = WordFollower(
+        ref,
+        tokens,
+        hintAyah: ayahIdx - 3,
+        hintEndAyah: ayahIdx + 3,
+        enableMistakeDetection: true,
+      );
+      for (int i = 0; i < stream.length; i += 4) {
+        f.push(stream.sublist(i, (i + 4).clamp(0, stream.length)));
+      }
+      f.flushPendingVerification();
+      expect(f.locked, isTrue, reason: label);
+      expect(
+        f.mistakes,
+        isNot(contains(WordFollower.wordKey(ayahIdx, wordIdx))),
+        reason: '$label must not be false-flagged by streaming isSub',
+      );
+    }
+  });
+
+  test('WordFollower handles single-word Hifz repetition and soft makharij/labial confusions', () {
+    final ref = Reference.buildFromText(phonemesText, tokens, surahStarts);
+    final idOf = {for (int i = 0; i < tokens.length; i++) tokens[i]: i + 1};
+    List<int> phOf(String s) => [
+      for (final ch in s.runes.map(String.fromCharCode)) idOf[ch]!,
+    ];
+
+    // 1. Regression from Ghafir 40:7 w13..14: repeating `رَبَّنَا` (6 phonemes)
+    //    after a breath before `وَسِعْتَ` (decoded `بaصiعتa`) must neither jump
+    //    prematurely onto w14, trigger a stall, nor false-flag w14 as immediate_sub.
+    final ghafir7 = toAbsoluteAyahOffset(39, 6); // 40:7 == 4139
+    final repStream = phOf(
+      'سaبiحUنaبiحaمدiرaبiهiموaيuءمiنUنaبiهIوaيaستaغفiرUنaلiلaذIنaءAمaنUرaبaنAرaبaنAبaصiعتaكuلaشa',
+    );
+    for (final chunkSize in const [3, 4]) {
+      final f = WordFollower(
+        ref,
+        tokens,
+        hintAyah: ghafir7 - 2,
+        hintEndAyah: ghafir7 + 2,
+        enableMistakeDetection: true,
+      );
+      for (int i = 0; i < repStream.length; i += chunkSize) {
+        f.push(repStream.sublist(i, (i + chunkSize).clamp(0, repStream.length)));
+      }
+      f.flushPendingVerification();
+      expect(f.locked, isTrue);
+      expect(
+        f.mistakes,
+        isNot(contains(WordFollower.wordKey(ghafir7, 14))),
+        reason: 'Repeating رَبَّنَا before وَسِعْتَ (chunk=$chunkSize) must not false-flag 40:7 w14',
+      );
+    }
+
+    // 2. Regression from Al-Jathiyah 45:28 w0: `وَتَرٰي` (`وaتaرA`) decoded as
+    //    `مaطرA` (labial `و->م` + emphatic `ت->ط`) has zero hard consonant errors
+    //    and must be deferred to the acoustic verifier instead of immediate_sub.
+    final jathiyah28 = toAbsoluteAyahOffset(44, 27); // 45:28 == 4500
+    final softStream = phOf(
+      'aلiلAهiمuلكuسaمAوAتiوaلءaرضiوaيaومaتaقUمuسAعaتuيaومaءiذiيaخسaرuلمuبطiلUنaمaطرAكuلaءuمaتiں',
+    );
+    final fSoft = WordFollower(
+      ref,
+      tokens,
+      hintAyah: jathiyah28 - 2,
+      hintEndAyah: jathiyah28 + 2,
+      enableMistakeDetection: true,
+    );
+    for (int i = 0; i < softStream.length; i += 4) {
+      fSoft.push(softStream.sublist(i, (i + 4).clamp(0, softStream.length)));
+    }
+    fSoft.flushPendingVerification();
+    expect(fSoft.locked, isTrue);
+    expect(
+      fSoft.mistakes,
+      isNot(contains(WordFollower.wordKey(jathiyah28, 0))),
+      reason: 'Soft labial/emphatic confusion on 45:28 w0 (وَتَرٰي -> مaطرA) must not trigger immediate_sub',
+    );
+  });
+
   test('pageForWord keeps split-ayah words on their actual page across all Mushafs', () {
     final prevMushaf = Settings.instance.mushaf;
     addTearDown(() {

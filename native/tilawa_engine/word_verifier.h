@@ -24,6 +24,8 @@ class WordVerifier {
   static constexpr int kStreamShift10ms = 8;
   static constexpr float kDefaultShortVowelNeed = 7.1f;
   static constexpr float kEnsembleShortVowelNeed = 1.0f;
+  static constexpr float kEnsembleMinPeakLogProb = -1.5f;
+  static constexpr float kEnsembleDistinctConsonantNeed = 7.5f;
   static constexpr float kDefaultOtherNeed = 7.5f;
   static constexpr float kDefaultVowelLengthNeed = 8.0f;
 
@@ -58,9 +60,27 @@ class WordVerifier {
                  bool check_consonants,
                  float short_vowel_need,
                  float other_need,
-                 int32_t hint_ci,
-                 int32_t hint_obs_id,
+                 const uint8_t* hint_obs_ids,
                  TilawaVerifyResult* out_result);
+
+  // Initializes token/confusion lookup tables without loading an ONNX model
+  // (for deterministic C++ unit tests of `ScoreLogProbs`).
+  void InitTables(const std::string& tokens_utf8, int vocab);
+
+  // Runs CTC Viterbi forced alignment and LLR slip scoring directly on a
+  // precomputed `[t20, vocab]` log-probability matrix.
+  int32_t ScoreLogProbs(const float* log_probs,
+                        int32_t t20,
+                        const uint8_t* target_ids,
+                        int32_t total_len,
+                        int32_t cur_start,
+                        int32_t cur_len,
+                        bool paused_after,
+                        bool check_consonants,
+                        float short_vowel_need,
+                        float other_need,
+                        const uint8_t* hint_obs_ids,
+                        TilawaVerifyResult* out_result) const;
 
   void Cleanup();
 
@@ -74,8 +94,11 @@ class WordVerifier {
 
   int vocab_ = 38;
   uint8_t confusion_[64][64] = {};
+  bool is_soft_labial_pair_[64][64] = {};
   bool is_short_vowel_[64] = {};
   bool is_vowel_[64] = {};
+  bool is_emphatic_[64] = {};
+  bool is_pharyngeal_[64] = {};
   int ha_id_ = -1;
   int ya_id_ = -1;
   int waw_id_ = -1;
