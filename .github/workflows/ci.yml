@@ -30,3 +30,9 @@ jobs:
         run: flutter pub get
       - name: 📉 Run all app tests
         run: flutter test --run-skipped
+      - name: 🔬 Run native word verifier C++ & corpus tests
+        run: |
+          cmake -S native/tilawa_engine -B build/tilawa_host -DTILAWA_BUILD_TESTS=ON
+          cmake --build build/tilawa_host -j --target word_verifier_test word_verifier_corpus_test
+          ./build/tilawa_host/word_verifier_test
+          ./build/tilawa_host/word_verifier_corpus_test test/tilawa_corpus/fixtures/verifier_corpus.bin

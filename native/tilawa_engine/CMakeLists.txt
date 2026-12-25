@@ -58,4 +58,12 @@ if(TILAWA_BUILD_TESTS AND NOT ANDROID)
   )
   target_link_libraries(word_verifier_test PRIVATE Threads::Threads dl m)
   target_compile_options(word_verifier_test PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+
+  add_executable(word_verifier_corpus_test tests/word_verifier_corpus_test.cpp word_verifier.cpp)
+  target_include_directories(word_verifier_corpus_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ort
+  )
+  target_link_libraries(word_verifier_corpus_test PRIVATE Threads::Threads dl m)
+  target_compile_options(word_verifier_corpus_test PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 endif()

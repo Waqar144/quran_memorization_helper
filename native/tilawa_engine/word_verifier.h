@@ -50,6 +50,8 @@ class WordVerifier {
   // Verifies `cur_len` phonemes starting at `cur_start` within `target_ids[0..total_len)`
   // over `raw_fbank` (`t10 * 80` raw 10 ms mel frames).
   // Thread-safe: serialized internally via `verify_mu_`.
+  // When `out_log_probs` is non-null, writes the raw `[t20, vocab]` log-probs
+  // (and sets `*out_t20` when non-null) for offline fixture extraction.
   int32_t Verify(const float* raw_fbank,
                  int32_t t10,
                  const uint8_t* target_ids,
@@ -61,7 +63,11 @@ class WordVerifier {
                  float short_vowel_need,
                  float other_need,
                  const uint8_t* hint_obs_ids,
-                 TilawaVerifyResult* out_result);
+                 TilawaVerifyResult* out_result,
+                 std::vector<float>* out_log_probs = nullptr,
+                 int32_t* out_t20 = nullptr);
+
+  int vocab() const { return vocab_; }
 
   // Initializes token/confusion lookup tables without loading an ONNX model
   // (for deterministic C++ unit tests of `ScoreLogProbs`).

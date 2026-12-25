@@ -156,6 +156,28 @@ TILAWA_EXPORT int32_t tilawa_engine_verify_word(
     const uint8_t* hint_obs_ids,
     TilawaVerifyResult* out_result);
 
+// Identical to `tilawa_engine_verify_word`, and also copies the raw `[t20, vocab]`
+// verifier log-probabilities into `out_log_probs` (up to `max_log_probs` floats)
+// and writes `t20` / `vocab` to `out_t20` / `out_vocab` when non-NULL.
+TILAWA_EXPORT int32_t tilawa_engine_verify_word_dump(
+    TilawaEngine* engine,
+    int32_t crop_start_frame40,
+    int32_t crop_end_frame40,
+    const uint8_t* target_ids,
+    int32_t total_len,
+    int32_t cur_start,
+    int32_t cur_len,
+    int32_t paused_after,
+    int32_t check_consonants,
+    float short_vowel_need,
+    float other_need,
+    const uint8_t* hint_obs_ids,
+    TilawaVerifyResult* out_result,
+    float* out_log_probs,
+    int32_t max_log_probs,
+    int32_t* out_t20,
+    int32_t* out_vocab);
+
 #ifdef __cplusplus
 }
 #endif

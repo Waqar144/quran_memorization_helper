@@ -678,4 +678,65 @@ TILAWA_EXPORT int32_t tilawa_engine_verify_word(
       out_result);
 }
 
+TILAWA_EXPORT int32_t tilawa_engine_verify_word_dump(
+    TilawaEngine* engine,
+    int32_t crop_start_frame40,
+    int32_t crop_end_frame40,
+    const uint8_t* target_ids,
+    int32_t total_len,
+    int32_t cur_start,
+    int32_t cur_len,
+    int32_t paused_after,
+    int32_t check_consonants,
+    float short_vowel_need,
+    float other_need,
+    const uint8_t* hint_obs_ids,
+    TilawaVerifyResult* out_result,
+    float* out_log_probs,
+    int32_t max_log_probs,
+    int32_t* out_t20,
+    int32_t* out_vocab) {
+  if (out_t20) *out_t20 = 0;
+  if (out_vocab) *out_vocab = 0;
+  if (!out_result) return -1;
+  std::memset(out_result, 0, sizeof(*out_result));
+  out_result->phoneme_index = -1;
+  out_result->expected_id = -1;
+  out_result->observed_id = -1;
+  if (!engine || !engine->verifier.ready()) {
+    out_result->status = 2;  // skipped
+    return 2;
+  }
+  std::vector<float> crop;
+  int32_t t10 = 0;
+  if (!engine->CopyFbankCrop(crop_start_frame40, crop_end_frame40, &crop, &t10)) {
+    out_result->status = 2;  // skipped
+    return 2;
+  }
+  std::vector<float> lp;
+  int32_t t20 = 0;
+  const int32_t rc = engine->verifier.Verify(
+      crop.data(),
+      t10,
+      target_ids,
+      total_len,
+      cur_start,
+      cur_len,
+      paused_after != 0,
+      check_consonants != 0,
+      short_vowel_need,
+      other_need,
+      hint_obs_ids,
+      out_result,
+      out_log_probs ? &lp : nullptr,
+      &t20);
+  if (out_t20) *out_t20 = t20;
+  if (out_vocab) *out_vocab = engine->verifier.vocab();
+  if (out_log_probs && !lp.empty() && max_log_probs > 0) {
+    const int32_t n = std::min<int32_t>(static_cast<int32_t>(lp.size()), max_log_probs);
+    std::memcpy(out_log_probs, lp.data(), static_cast<size_t>(n) * sizeof(float));
+  }
+  return rc;
+}
+
 }  // extern "C"

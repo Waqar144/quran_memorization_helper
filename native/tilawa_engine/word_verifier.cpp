@@ -407,7 +407,9 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
                              float short_vowel_need,
                              float other_need,
                              const uint8_t* hint_obs_ids,
-                             TilawaVerifyResult* out_result) {
+                             TilawaVerifyResult* out_result,
+                             std::vector<float>* out_log_probs,
+                             int32_t* out_t20) {
   if (!out_result) return -1;
   std::memset(out_result, 0, sizeof(*out_result));
   out_result->phoneme_index = -1;
@@ -515,6 +517,11 @@ int32_t WordVerifier::Verify(const float* raw_fbank,
   }
 
   const float* log_probs = static_cast<const float*>(lp_raw);
+  if (out_log_probs && t20 > 0) {
+    const size_t n_elems = static_cast<size_t>(t20) * static_cast<size_t>(vocab_);
+    out_log_probs->assign(log_probs, log_probs + n_elems);
+    if (out_t20) *out_t20 = t20;
+  }
   const int32_t rc = ScoreLogProbs(log_probs,
                                    t20,
                                    target_ids,
